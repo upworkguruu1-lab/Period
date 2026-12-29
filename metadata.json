@@ -1,0 +1,6 @@
+{
+  "name": "МосПаттерн",
+  "description": "Анализатор закономерностей, сезонности и кластеров волатильности для акций и фьючерсов Московской биржи через API Т-Инвестиции и CSV.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

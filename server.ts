@@ -1,0 +1,545 @@
+import 'dotenv/config';
+import express from 'express';
+import type { Request, Response } from 'express';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+// Фиксированный allowlist официальных адресов REST API v2 Т-Инвестиции
+const T_INVEST_PROD_BASE = 'https://invest-public-api.tbank.ru/rest';
+const T_INVEST_SANDBOX_BASE = 'https://sandbox-invest-public-api.tbank.ru/rest';
+
+const getBaseUrl = (): string => {
+  return process.env.T_INVEST_API_SANDBOX === 'true'
+    ? T_INVEST_SANDBOX_BASE
+    : T_INVEST_PROD_BASE;
+};
+
+const getToken = (): string => {
+  return (process.env.T_INVEST_API_TOKEN ?? '').trim();
+};
+
+interface Quotation {
+  units?: string | number;
+  nano?: number;
+}
+
+interface NormalizedInstrument {
+  uid: string;
+  figi: string;
+  ticker: string;
+  name: string;
+  type: 'share' | 'future';
+  currency: string;
+  lot: number;
+  classCode: string;
+  exchange: string;
+  expirationDate?: string;
+  basicAsset?: string;
+}
+
+interface NormalizedCandle {
+  time: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+interface IntervalConfig {
+  maxChunkMs: number;
+  maxChunks: number;
+  isIntraday: boolean;
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+const INTERVAL_MAP: Record<string, IntervalConfig> = {
+  CANDLE_INTERVAL_1_MIN: { maxChunkMs: DAY_MS, maxChunks: 31, isIntraday: true },
+  CANDLE_INTERVAL_5_MIN: { maxChunkMs: 6.9 * DAY_MS, maxChunks: 26, isIntraday: true },
+  CANDLE_INTERVAL_15_MIN: { maxChunkMs: 20 * DAY_MS, maxChunks: 24, isIntraday: true },
+  CANDLE_INTERVAL_30_MIN: { maxChunkMs: 20 * DAY_MS, maxChunks: 24, isIntraday: true },
+  CANDLE_INTERVAL_HOUR: { maxChunkMs: 85 * DAY_MS, maxChunks: 24, isIntraday: true },
+  CANDLE_INTERVAL_2_HOUR: { maxChunkMs: 85 * DAY_MS, maxChunks: 24, isIntraday: true },
+  CANDLE_INTERVAL_4_HOUR: { maxChunkMs: 85 * DAY_MS, maxChunks: 24, isIntraday: true },
+  CANDLE_INTERVAL_DAY: { maxChunkMs: 5 * 365 * DAY_MS, maxChunks: 4, isIntraday: false },
+  CANDLE_INTERVAL_WEEK: { maxChunkMs: 5 * 365 * DAY_MS, maxChunks: 4, isIntraday: false },
+  CANDLE_INTERVAL_MONTH: { maxChunkMs: 9 * 365 * DAY_MS, maxChunks: 3, isIntraday: false },
+};
+
+const POPULAR_SHARES = new Set([
+  'SBER',
+  'SBERP',
+  'GAZP',
+  'LKOH',
+  'YDEX',
+  'NVTK',
+  'ROSN',
+  'GMKN',
+  'T',
+  'PLZL',
+  'TATN',
+  'VTBR',
+  'ALRS',
+  'MGNT',
+  'SNGSP',
+  'SNGS',
+  'CHMF',
+  'OZON',
+  'MOEX',
+  'MTSS',
+  'IRAO',
+  'PHOR',
+  'AFLT',
+  'RUAL',
+  'NLMK',
+  'PIKK',
+  'RTKM',
+  'AFKS',
+  'HEAD',
+  'SVCB',
+]);
+
+const POPULAR_FUTURE_PREFIXES = [
+  'IMOEXF',
+  'CNYRUBF',
+  'USDRUBF',
+  'EURRUBF',
+  'GLDRUBF',
+  'Si',
+  'RI',
+  'MX',
+  'CNY',
+  'CR',
+  'BR',
+  'GD',
+  'NG',
+  'SV',
+  'SR',
+  'GZ',
+  'LK',
+  'VB',
+  'YD',
+  'TN',
+];
+
+const parseQuotation = (q?: Quotation): number => {
+  if (!q) return 0;
+  const units = Number(q.units ?? 0);
+  const nano = Number(q.nano ?? 0);
+  if (!Number.isFinite(units) || !Number.isFinite(nano)) return 0;
+  return units + nano / 1e9;
+};
+
+class TInvestError extends Error {
+  status: number;
+  code: string;
+
+  constructor(message: string, status: number, code: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function callTInvest<T>(servicePath: string, body: Record<string, unknown>, retry = 0): Promise<T> {
+  const token = getToken();
+  if (!token) {
+    throw new TInvestError(
+      'Серверный токен T_INVEST_API_TOKEN не задан. Добавьте его в Secrets или загрузите CSV-файл с историей свечей.',
+      401,
+      'TOKEN_MISSING'
+    );
+  }
+
+  const url = `${getBaseUrl()}/${servicePath}`;
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(20000),
+  });
+
+  if (response.status === 429 && retry < 2) {
+    await sleep(600 * (retry + 1));
+    return callTInvest<T>(servicePath, body, retry + 1);
+  }
+
+  if (!response.ok) {
+    let detail = '';
+    try {
+      const errJson = (await response.json()) as { message?: string; description?: string };
+      detail = errJson.message || errJson.description || '';
+    } catch {
+      detail = '';
+    }
+
+    if (response.status === 401 || response.status === 403) {
+      throw new TInvestError(
+        'Токен Т-Инвестиции отклонён или не имеет прав чтения. Проверьте значение T_INVEST_API_TOKEN в Secrets.',
+        401,
+        'TOKEN_INVALID'
+      );
+    }
+    if (response.status === 429) {
+      throw new TInvestError(
+        'Превышен лимит запросов к API Т-Инвестиции. Подождите несколько секунд и повторите.',
+        429,
+        'RATE_LIMIT'
+      );
+    }
+    throw new TInvestError(
+      detail ? `Ошибка API Т-Инвестиции: ${detail}` : `Ошибка API Т-Инвестиции (код ${response.status}).`,
+      502,
+      'UPSTREAM_ERROR'
+    );
+  }
+
+  return (await response.json()) as T;
+}
+
+// Кэш справочников инструментов (TTL 10 минут)
+let instrumentsCache: {
+  shares: NormalizedInstrument[];
+  futures: NormalizedInstrument[];
+  expiresAt: number;
+} | null = null;
+
+// LRU-кэш свечей (TTL 5 минут, макс 40 записей)
+const candlesCache = new Map<string, { data: NormalizedCandle[]; expiresAt: number }>();
+
+function setCachedCandles(key: string, data: NormalizedCandle[]) {
+  if (candlesCache.size >= 40) {
+    const oldestKey = candlesCache.keys().next().value;
+    if (oldestKey) candlesCache.delete(oldestKey);
+  }
+  candlesCache.set(key, { data, expiresAt: Date.now() + 5 * 60 * 1000 });
+}
+
+interface RawShare {
+  uid?: string;
+  figi?: string;
+  ticker?: string;
+  name?: string;
+  currency?: string;
+  lot?: number;
+  classCode?: string;
+  exchange?: string;
+  apiTradeAvailableFlag?: boolean;
+}
+
+interface RawFuture {
+  uid?: string;
+  figi?: string;
+  ticker?: string;
+  name?: string;
+  currency?: string;
+  lot?: number;
+  classCode?: string;
+  exchange?: string;
+  expirationDate?: string;
+  basicAsset?: string;
+  apiTradeAvailableFlag?: boolean;
+}
+
+async function loadCatalogs(): Promise<{ shares: NormalizedInstrument[]; futures: NormalizedInstrument[] }> {
+  if (instrumentsCache && Date.now() < instrumentsCache.expiresAt) {
+    return instrumentsCache;
+  }
+
+  const [sharesRes, futuresRes] = await Promise.all([
+    callTInvest<{ instruments?: RawShare[] }>(
+      'tinkoff.public.invest.api.contract.v1.InstrumentsService/Shares',
+      { instrumentStatus: 'INSTRUMENT_STATUS_BASE' }
+    ),
+    callTInvest<{ instruments?: RawFuture[] }>(
+      'tinkoff.public.invest.api.contract.v1.InstrumentsService/Futures',
+      { instrumentStatus: 'INSTRUMENT_STATUS_BASE' }
+    ),
+  ]);
+
+  const shares: NormalizedInstrument[] = (sharesRes.instruments ?? [])
+    .filter((s) => s.uid && s.ticker && (s.currency?.toLowerCase() === 'rub' || s.classCode === 'TQBR'))
+    .map((s) => ({
+      uid: s.uid!,
+      figi: s.figi ?? s.uid!,
+      ticker: s.ticker!,
+      name: s.name ?? s.ticker!,
+      type: 'share' as const,
+      currency: (s.currency ?? 'rub').toUpperCase(),
+      lot: Number(s.lot ?? 1),
+      classCode: s.classCode ?? 'TQBR',
+      exchange: s.exchange ?? 'MOEX',
+    }));
+
+  const futures: NormalizedInstrument[] = (futuresRes.instruments ?? [])
+    .filter((f) => f.uid && f.ticker)
+    .map((f) => ({
+      uid: f.uid!,
+      figi: f.figi ?? f.uid!,
+      ticker: f.ticker!,
+      name: f.name ?? f.ticker!,
+      type: 'future' as const,
+      currency: (f.currency ?? 'rub').toUpperCase(),
+      lot: Number(f.lot ?? 1),
+      classCode: f.classCode ?? 'SPBFUT',
+      exchange: f.exchange ?? 'FORTS',
+      expirationDate: f.expirationDate,
+      basicAsset: f.basicAsset,
+    }));
+
+  // Сортируем акции: сначала ликвидные голубые фишки MOEX
+  shares.sort((a, b) => {
+    const aPop = POPULAR_SHARES.has(a.ticker) ? 0 : 1;
+    const bPop = POPULAR_SHARES.has(b.ticker) ? 0 : 1;
+    if (aPop !== bPop) return aPop - bPop;
+    return a.ticker.localeCompare(b.ticker, 'ru');
+  });
+
+  // Сортируем фьючерсы: сначала вечные и основные ликвидные серии с ближайшей экспирацией
+  const rankFuture = (t: string): number => {
+    const idx = POPULAR_FUTURE_PREFIXES.findIndex((p) => t === p || t.startsWith(p));
+    return idx === -1 ? 999 : idx;
+  };
+  futures.sort((a, b) => {
+    const ra = rankFuture(a.ticker);
+    const rb = rankFuture(b.ticker);
+    if (ra !== rb) return ra - rb;
+    const ea = a.expirationDate ? Date.parse(a.expirationDate) : Number.MAX_SAFE_INTEGER;
+    const eb = b.expirationDate ? Date.parse(b.expirationDate) : Number.MAX_SAFE_INTEGER;
+    return ea - eb;
+  });
+
+  instrumentsCache = {
+    shares,
+    futures,
+    expiresAt: Date.now() + 10 * 60 * 1000,
+  };
+  return instrumentsCache;
+}
+
+const app = express();
+app.use(express.json({ limit: '256kb' }));
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  next();
+});
+
+app.get('/api/health', (_req: Request, res: Response) => {
+  res.json({
+    configured: Boolean(getToken()),
+    sandbox: process.env.T_INVEST_API_SANDBOX === 'true',
+  });
+});
+
+app.get('/api/instruments', async (req: Request, res: Response) => {
+  try {
+    const rawType = typeof req.query.type === 'string' ? req.query.type : 'all';
+    const typeFilter = rawType === 'share' || rawType === 'future' ? rawType : 'all';
+    const query = (typeof req.query.q === 'string' ? req.query.q : '').trim().slice(0, 40).toLowerCase();
+
+    const catalogs = await loadCatalogs();
+    let pool: NormalizedInstrument[] = [];
+    if (typeFilter === 'share') pool = catalogs.shares;
+    else if (typeFilter === 'future') pool = catalogs.futures;
+    else pool = [...catalogs.shares, ...catalogs.futures];
+
+    if (query) {
+      pool = pool.filter(
+        (item) =>
+          item.ticker.toLowerCase().includes(query) ||
+          item.name.toLowerCase().includes(query) ||
+          (item.basicAsset?.toLowerCase().includes(query) ?? false)
+      );
+      pool.sort((a, b) => {
+        const aExact = a.ticker.toLowerCase() === query ? 0 : a.ticker.toLowerCase().startsWith(query) ? 1 : 2;
+        const bExact = b.ticker.toLowerCase() === query ? 0 : b.ticker.toLowerCase().startsWith(query) ? 1 : 2;
+        if (aExact !== bExact) return aExact - bExact;
+        return a.ticker.localeCompare(b.ticker, 'ru');
+      });
+    }
+
+    res.json({ instruments: pool.slice(0, 60), total: pool.length });
+  } catch (err) {
+    if (err instanceof TInvestError) {
+      res.status(err.status).json({ error: err.message, code: err.code });
+      return;
+    }
+    res.status(502).json({ error: 'Не удалось загрузить список инструментов Т-Инвестиции.', code: 'UNKNOWN' });
+  }
+});
+
+interface RawCandle {
+  open?: Quotation;
+  high?: Quotation;
+  low?: Quotation;
+  close?: Quotation;
+  volume?: string | number;
+  time?: string;
+  isComplete?: boolean;
+}
+
+app.post('/api/candles', async (req: Request, res: Response) => {
+  try {
+    const body = req.body as {
+      instrumentId?: unknown;
+      interval?: unknown;
+      from?: unknown;
+      to?: unknown;
+    };
+
+    const instrumentId = typeof body.instrumentId === 'string' ? body.instrumentId.trim() : '';
+    const interval = typeof body.interval === 'string' ? body.interval.trim() : '';
+    const fromRaw = typeof body.from === 'string' ? body.from : '';
+    const toRaw = typeof body.to === 'string' ? body.to : '';
+
+    if (!/^[A-Za-z0-9_-]{4,64}$/.test(instrumentId)) {
+      res.status(400).json({ error: 'Некорректный идентификатор инструмента.', code: 'BAD_REQUEST' });
+      return;
+    }
+
+    const intervalCfg = INTERVAL_MAP[interval];
+    if (!intervalCfg) {
+      res.status(400).json({ error: 'Неподдерживаемый таймфрейм.', code: 'BAD_REQUEST' });
+      return;
+    }
+
+    const fromMs = Date.parse(fromRaw);
+    const toMs = Date.parse(toRaw);
+    if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || fromMs >= toMs) {
+      res.status(400).json({ error: 'Некорректный диапазон дат (from/to).', code: 'BAD_REQUEST' });
+      return;
+    }
+
+    const nowMs = Date.now();
+    const clampedToMs = Math.min(toMs, nowMs);
+    const maxSpanMs = intervalCfg.maxChunkMs * intervalCfg.maxChunks;
+    const clampedFromMs = Math.max(fromMs, clampedToMs - maxSpanMs);
+
+    const cacheKey = `${instrumentId}|${interval}|${Math.floor(clampedFromMs / 60000)}|${Math.floor(clampedToMs / 60000)}`;
+    const cached = candlesCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      res.json({
+        candles: cached.data,
+        truncated: clampedFromMs > fromMs,
+        from: new Date(clampedFromMs).toISOString(),
+        to: new Date(clampedToMs).toISOString(),
+      });
+      return;
+    }
+
+    // Разбиваем диапазон на допустимые для GetCandles отрезки
+    const chunks: Array<{ from: string; to: string }> = [];
+    let cursor = clampedFromMs;
+    while (cursor < clampedToMs && chunks.length < intervalCfg.maxChunks) {
+      const next = Math.min(cursor + intervalCfg.maxChunkMs, clampedToMs);
+      chunks.push({
+        from: new Date(cursor).toISOString(),
+        to: new Date(next).toISOString(),
+      });
+      cursor = next;
+    }
+
+    const candleMap = new Map<string, NormalizedCandle>();
+
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i];
+      const data = await callTInvest<{ candles?: RawCandle[] }>(
+        'tinkoff.public.invest.api.contract.v1.MarketDataService/GetCandles',
+        {
+          instrumentId,
+          from: chunk.from,
+          to: chunk.to,
+          interval,
+        }
+      );
+
+      for (const c of data.candles ?? []) {
+        if (!c.time) continue;
+        const open = parseQuotation(c.open);
+        const high = parseQuotation(c.high);
+        const low = parseQuotation(c.low);
+        const close = parseQuotation(c.close);
+        const volume = Number(c.volume ?? 0);
+        if (open <= 0 || high <= 0 || low <= 0 || close <= 0) continue;
+        candleMap.set(c.time, {
+          time: c.time,
+          open,
+          high,
+          low,
+          close,
+          volume: Number.isFinite(volume) ? volume : 0,
+        });
+      }
+
+      if (i < chunks.length - 1) {
+        await sleep(60);
+      }
+    }
+
+    const candles = Array.from(candleMap.values()).sort(
+      (a, b) => Date.parse(a.time) - Date.parse(b.time)
+    );
+
+    setCachedCandles(cacheKey, candles);
+
+    res.json({
+      candles,
+      truncated: clampedFromMs > fromMs,
+      from: new Date(clampedFromMs).toISOString(),
+      to: new Date(clampedToMs).toISOString(),
+    });
+  } catch (err) {
+    if (err instanceof TInvestError) {
+      res.status(err.status).json({ error: err.message, code: err.code });
+      return;
+    }
+    res.status(502).json({ error: 'Не удалось загрузить исторические свечи.', code: 'UNKNOWN' });
+  }
+});
+
+// JSON 404 для неизвестных /api/* маршрутов
+app.use('/api', (_req: Request, res: Response) => {
+  res.status(404).json({ error: 'API endpoint not found' });
+});
+
+async function startServer() {
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR !== 'true',
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.use((_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`МосПаттерн server listening on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});
