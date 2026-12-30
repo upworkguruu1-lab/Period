@@ -1,11 +1,41 @@
 import 'dotenv/config';
 import express from 'express';
 import type { Request, Response } from 'express';
+import fs from 'node:fs';
+import https from 'node:https';
 import path from 'node:path';
+import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+// Выделенный HTTPS-агент со строгой проверкой TLS (rejectUnauthorized: true)
+// и встроенным корневым/промежуточным сертификатом НУЦ Минцифры РФ (Russian Trusted CA)
+const buildTInvestAgent = (): https.Agent => {
+  const caCerts: string[] = [...tls.rootCertificates];
+  const bundledCaPath = path.resolve(__dirname, 'certs', 'russian_trusted_ca.pem');
+  if (fs.existsSync(bundledCaPath)) {
+    const pemContent = fs.readFileSync(bundledCaPath, 'utf8');
+    if (pemContent.includes('BEGIN CERTIFICATE')) {
+      caCerts.push(pemContent);
+    }
+  }
+  const extraCaPath = (process.env.NODE_EXTRA_CA_CERTS ?? '').trim();
+  if (extraCaPath && fs.existsSync(extraCaPath)) {
+    const extraContent = fs.readFileSync(extraCaPath, 'utf8');
+    if (extraContent.includes('BEGIN CERTIFICATE')) {
+      caCerts.push(extraContent);
+    }
+  }
+  return new https.Agent({
+    ca: caCerts,
+    rejectUnauthorized: true,
+    keepAlive: true,
+  });
+};
+
+const tInvestAgent = buildTInvestAgent();
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -150,45 +180,138 @@ class TInvestError extends Error {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const SSL_ERROR_CODES = new Set([
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+  'CERT_UNTRUSTED',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'CERT_HAS_EXPIRED',
+]);
+
+function postJsonWithAgent(
+  urlStr: string,
+  payload: string,
+  token: string,
+  timeoutMs: number
+): Promise<{ status: number; text: string }> {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(urlStr);
+    const req = https.request(
+      {
+        hostname: parsed.hostname,
+        port: parsed.port || 443,
+        path: `${parsed.pathname}${parsed.search}`,
+        method: 'POST',
+        agent: tInvestAgent,
+        timeout: timeoutMs,
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'Content-Length': Buffer.byteLength(payload),
+          Authorization: `Bearer ${token}`,
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            text: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+      }
+    );
+
+    req.on('timeout', () => {
+      const err = new Error('Request timed out') as Error & { code?: string };
+      err.code = 'ETIMEDOUT';
+      req.destroy(err);
+    });
+    req.on('error', reject);
+    req.write(payload);
+    req.end();
+  });
+}
+
 async function callTInvest<T>(servicePath: string, body: Record<string, unknown>, retry = 0): Promise<T> {
   const token = getToken();
   if (!token) {
     throw new TInvestError(
-      'Серверный токен T_INVEST_API_TOKEN не задан. Добавьте его в Secrets или загрузите CSV-файл с историей свечей.',
+      'Серверный токен T_INVEST_API_TOKEN не задан. Добавьте его в Secrets или .env (локально) либо загрузите CSV-файл.',
       401,
       'TOKEN_MISSING'
     );
   }
 
   const url = `${getBaseUrl()}/${servicePath}`;
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(20000),
-  });
+  const payload = JSON.stringify(body);
+  let response: { status: number; text: string };
+  try {
+    response = await postJsonWithAgent(url, payload, token, 20000);
+  } catch (rawErr) {
+    const err = rawErr as Error & { code?: string; cause?: { code?: string; message?: string } };
+    const code = err?.code ?? err?.cause?.code ?? err?.name ?? 'NETWORK_ERROR';
+    const detail = err?.cause?.message ?? err?.message ?? '';
+    console.error(`[T-Invest] ${servicePath} network error: ${code}${detail ? ` (${detail})` : ''}`);
+
+    if (SSL_ERROR_CODES.has(code)) {
+      throw new TInvestError(
+        `Ошибка SSL-сертификата (${code}): проверьте наличие файла certs/russian_trusted_ca.pem или задайте NODE_EXTRA_CA_CERTS.`,
+        502,
+        'SSL_ERROR'
+      );
+    }
+    if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
+      throw new TInvestError(
+        'Не удалось найти сервер invest-public-api.tbank.ru (DNS). Проверьте интернет или настройки VPN.',
+        502,
+        'DNS_ERROR'
+      );
+    }
+    if (code === 'TimeoutError' || code === 'AbortError' || code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT') {
+      throw new TInvestError(
+        'Превышено время ожидания ответа от invest-public-api.tbank.ru. Если включён зарубежный VPN, попробуйте отключить его.',
+        504,
+        'TIMEOUT'
+      );
+    }
+    if (code === 'ECONNREFUSED' || code === 'ECONNRESET') {
+      throw new TInvestError(
+        `Соединение с invest-public-api.tbank.ru сброшено (${code}). Проверьте VPN, прокси или антивирус.`,
+        502,
+        'CONN_RESET'
+      );
+    }
+    throw new TInvestError(
+      `Сетевая ошибка при обращении к API Т-Инвестиции (${code}). Подробности в окне терминала.`,
+      502,
+      'NETWORK_ERROR'
+    );
+  }
 
   if (response.status === 429 && retry < 2) {
     await sleep(600 * (retry + 1));
     return callTInvest<T>(servicePath, body, retry + 1);
   }
 
-  if (!response.ok) {
+  if (response.status < 200 || response.status >= 300) {
     let detail = '';
-    try {
-      const errJson = (await response.json()) as { message?: string; description?: string };
-      detail = errJson.message || errJson.description || '';
-    } catch {
-      detail = '';
+    if (response.text) {
+      try {
+        const errJson = JSON.parse(response.text) as { message?: string; description?: string };
+        detail = errJson.message || errJson.description || '';
+      } catch {
+        detail = response.text.slice(0, 180).replace(/<[^>]*>/g, ' ').trim();
+      }
     }
+
+    console.error(`[T-Invest] ${servicePath} HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
 
     if (response.status === 401 || response.status === 403) {
       throw new TInvestError(
-        'Токен Т-Инвестиции отклонён или не имеет прав чтения. Проверьте значение T_INVEST_API_TOKEN в Secrets.',
+        'Токен Т-Инвестиции отклонён или не имеет прав чтения. Проверьте значение T_INVEST_API_TOKEN (без лишних кавычек и пробелов).',
         401,
         'TOKEN_INVALID'
       );
@@ -201,21 +324,18 @@ async function callTInvest<T>(servicePath: string, body: Record<string, unknown>
       );
     }
     throw new TInvestError(
-      detail ? `Ошибка API Т-Инвестиции: ${detail}` : `Ошибка API Т-Инвестиции (код ${response.status}).`,
+      detail ? `Ошибка API Т-Инвестиции (${response.status}): ${detail}` : `Ошибка API Т-Инвестиции (код ${response.status}).`,
       502,
       'UPSTREAM_ERROR'
     );
   }
 
-  return (await response.json()) as T;
+  return JSON.parse(response.text) as T;
 }
 
-// Кэш справочников инструментов (TTL 10 минут)
-let instrumentsCache: {
-  shares: NormalizedInstrument[];
-  futures: NormalizedInstrument[];
-  expiresAt: number;
-} | null = null;
+// Раздельный кэш справочников акций и фьючерсов (TTL 10 минут)
+let sharesCache: { data: NormalizedInstrument[]; expiresAt: number } | null = null;
+let futuresCache: { data: NormalizedInstrument[]; expiresAt: number } | null = null;
 
 // LRU-кэш свечей (TTL 5 минут, макс 40 записей)
 const candlesCache = new Map<string, { data: NormalizedCandle[]; expiresAt: number }>();
@@ -254,22 +374,12 @@ interface RawFuture {
   apiTradeAvailableFlag?: boolean;
 }
 
-async function loadCatalogs(): Promise<{ shares: NormalizedInstrument[]; futures: NormalizedInstrument[] }> {
-  if (instrumentsCache && Date.now() < instrumentsCache.expiresAt) {
-    return instrumentsCache;
-  }
-
-  const [sharesRes, futuresRes] = await Promise.all([
-    callTInvest<{ instruments?: RawShare[] }>(
-      'tinkoff.public.invest.api.contract.v1.InstrumentsService/Shares',
-      { instrumentStatus: 'INSTRUMENT_STATUS_BASE' }
-    ),
-    callTInvest<{ instruments?: RawFuture[] }>(
-      'tinkoff.public.invest.api.contract.v1.InstrumentsService/Futures',
-      { instrumentStatus: 'INSTRUMENT_STATUS_BASE' }
-    ),
-  ]);
-
+async function loadShares(): Promise<NormalizedInstrument[]> {
+  if (sharesCache && Date.now() < sharesCache.expiresAt) return sharesCache.data;
+  const sharesRes = await callTInvest<{ instruments?: RawShare[] }>(
+    'tinkoff.public.invest.api.contract.v1.InstrumentsService/Shares',
+    { instrumentStatus: 'INSTRUMENT_STATUS_BASE' }
+  );
   const shares: NormalizedInstrument[] = (sharesRes.instruments ?? [])
     .filter((s) => s.uid && s.ticker && (s.currency?.toLowerCase() === 'rub' || s.classCode === 'TQBR'))
     .map((s) => ({
@@ -284,6 +394,23 @@ async function loadCatalogs(): Promise<{ shares: NormalizedInstrument[]; futures
       exchange: s.exchange ?? 'MOEX',
     }));
 
+  shares.sort((a, b) => {
+    const aPop = POPULAR_SHARES.has(a.ticker) ? 0 : 1;
+    const bPop = POPULAR_SHARES.has(b.ticker) ? 0 : 1;
+    if (aPop !== bPop) return aPop - bPop;
+    return a.ticker.localeCompare(b.ticker, 'ru');
+  });
+
+  sharesCache = { data: shares, expiresAt: Date.now() + 10 * 60 * 1000 };
+  return shares;
+}
+
+async function loadFutures(): Promise<NormalizedInstrument[]> {
+  if (futuresCache && Date.now() < futuresCache.expiresAt) return futuresCache.data;
+  const futuresRes = await callTInvest<{ instruments?: RawFuture[] }>(
+    'tinkoff.public.invest.api.contract.v1.InstrumentsService/Futures',
+    { instrumentStatus: 'INSTRUMENT_STATUS_BASE' }
+  );
   const futures: NormalizedInstrument[] = (futuresRes.instruments ?? [])
     .filter((f) => f.uid && f.ticker)
     .map((f) => ({
@@ -300,15 +427,6 @@ async function loadCatalogs(): Promise<{ shares: NormalizedInstrument[]; futures
       basicAsset: f.basicAsset,
     }));
 
-  // Сортируем акции: сначала ликвидные голубые фишки MOEX
-  shares.sort((a, b) => {
-    const aPop = POPULAR_SHARES.has(a.ticker) ? 0 : 1;
-    const bPop = POPULAR_SHARES.has(b.ticker) ? 0 : 1;
-    if (aPop !== bPop) return aPop - bPop;
-    return a.ticker.localeCompare(b.ticker, 'ru');
-  });
-
-  // Сортируем фьючерсы: сначала вечные и основные ликвидные серии с ближайшей экспирацией
   const rankFuture = (t: string): number => {
     const idx = POPULAR_FUTURE_PREFIXES.findIndex((p) => t === p || t.startsWith(p));
     return idx === -1 ? 999 : idx;
@@ -322,12 +440,8 @@ async function loadCatalogs(): Promise<{ shares: NormalizedInstrument[]; futures
     return ea - eb;
   });
 
-  instrumentsCache = {
-    shares,
-    futures,
-    expiresAt: Date.now() + 10 * 60 * 1000,
-  };
-  return instrumentsCache;
+  futuresCache = { data: futures, expiresAt: Date.now() + 10 * 60 * 1000 };
+  return futures;
 }
 
 const app = express();
@@ -350,11 +464,15 @@ app.get('/api/instruments', async (req: Request, res: Response) => {
     const typeFilter = rawType === 'share' || rawType === 'future' ? rawType : 'all';
     const query = (typeof req.query.q === 'string' ? req.query.q : '').trim().slice(0, 40).toLowerCase();
 
-    const catalogs = await loadCatalogs();
     let pool: NormalizedInstrument[] = [];
-    if (typeFilter === 'share') pool = catalogs.shares;
-    else if (typeFilter === 'future') pool = catalogs.futures;
-    else pool = [...catalogs.shares, ...catalogs.futures];
+    if (typeFilter === 'share') {
+      pool = await loadShares();
+    } else if (typeFilter === 'future') {
+      pool = await loadFutures();
+    } else {
+      const [shares, futures] = await Promise.all([loadShares(), loadFutures()]);
+      pool = [...shares, ...futures];
+    }
 
     if (query) {
       pool = pool.filter(
