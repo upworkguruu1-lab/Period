@@ -1,0 +1,516 @@
+import { MONTH_SHORT_RU, extractMskParts, median } from './analytics';
+import type {
+  Candle,
+  DirectionFilter,
+  YearOutcome,
+  YearlyPattern,
+  YearlyScanParams,
+} from '../types/market';
+
+export interface DailyBar {
+  year: number;
+  month: number; // 1..12
+  day: number; // 1..31
+  doy: number; // 0..364 (нормализованный день года без 29 фев для точного выравнивания)
+  utcDayNum: number; // Math.floor(Date.UTC(y, m-1, d) / DAY_MS)
+  time: string;
+  dateLabel: string; // DD.MM.YYYY
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  sourceStartIndex: number;
+  sourceEndIndex: number;
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MONTH_DAYS_STD = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+const MONTH_PREFIX_STD = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+
+export function monthDayToDoy(month: number, day: number): number {
+  const m = Math.max(1, Math.min(12, Math.round(month)));
+  const maxD = MONTH_DAYS_STD[m - 1];
+  const d = Math.max(1, Math.min(maxD, Math.round(day)));
+  return MONTH_PREFIX_STD[m - 1] + (d - 1);
+}
+
+export function doyToMonthDay(rawDoy: number): { month: number; day: number } {
+  const doy = ((rawDoy % 365) + 365) % 365;
+  for (let m = 11; m >= 0; m--) {
+    if (doy >= MONTH_PREFIX_STD[m]) {
+      return { month: m + 1, day: doy - MONTH_PREFIX_STD[m] + 1 };
+    }
+  }
+  return { month: 1, day: 1 };
+}
+
+export function formatMonthDayRu(month: number, day: number): string {
+  const label = MONTH_SHORT_RU[Math.max(0, Math.min(11, month - 1))] ?? '';
+  return `${day} ${label.toLowerCase()}`;
+}
+
+export function getMaxDayForMonth(month: number): number {
+  return MONTH_DAYS_STD[Math.max(0, Math.min(11, month - 1))] ?? 31;
+}
+
+export function aggregateToDaily(candles: Candle[]): DailyBar[] {
+  if (candles.length === 0) return [];
+  const map = new Map<string, DailyBar>();
+
+  for (let i = 0; i < candles.length; i++) {
+    const c = candles[i];
+    const m = extractMskParts(c.time, false);
+    const key = m.dateKey;
+    const clampedDay = m.month === 2 && m.day === 29 ? 28 : m.day;
+    const doy = monthDayToDoy(m.month, clampedDay);
+    const utcDayNum = Math.floor(Date.UTC(m.year, m.month - 1, m.day) / DAY_MS);
+
+    const existing = map.get(key);
+    if (!existing) {
+      map.set(key, {
+        year: m.year,
+        month: m.month,
+        day: m.day,
+        doy,
+        utcDayNum,
+        time: c.time,
+        dateLabel: m.label,
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+        volume: c.volume,
+        sourceStartIndex: i,
+        sourceEndIndex: i,
+      });
+    } else {
+      existing.high = Math.max(existing.high, c.high);
+      existing.low = Math.min(existing.low, c.low);
+      existing.close = c.close;
+      existing.volume += c.volume;
+      existing.sourceEndIndex = i;
+    }
+  }
+
+  return Array.from(map.values()).sort((a, b) => a.utcDayNum - b.utcDayNum);
+}
+
+/**
+ * Бинарный поиск индекса бара в dailyBars с ближайшим utcDayNum >= target (или <= target)
+ */
+function findBarAtOrAfter(bars: DailyBar[], targetDayNum: number, maxDriftDays: number): number {
+  let lo = 0;
+  let hi = bars.length - 1;
+  let ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (bars[mid].utcDayNum >= targetDayNum) {
+      ans = mid;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  if (ans !== -1 && bars[ans].utcDayNum - targetDayNum <= maxDriftDays) {
+    return ans;
+  }
+  return -1;
+}
+
+function findBarAtOrBefore(bars: DailyBar[], targetDayNum: number, maxDriftDays: number): number {
+  let lo = 0;
+  let hi = bars.length - 1;
+  let ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (bars[mid].utcDayNum <= targetDayNum) {
+      ans = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (ans !== -1 && targetDayNum - bars[ans].utcDayNum <= maxDriftDays) {
+    return ans;
+  }
+  return -1;
+}
+
+export function computeAvailableYears(dailyBars: DailyBar[]): number[] {
+  const yearsSet = new Set<number>();
+  for (const b of dailyBars) yearsSet.add(b.year);
+  return Array.from(yearsSet).sort((a, b) => a - b);
+}
+
+export function evaluateDateWindow(
+  dailyBars: DailyBar[],
+  startMonth: number,
+  startDay: number,
+  endMonth: number,
+  endDay: number,
+  thresholdPct: number,
+  direction: 'up' | 'down',
+  includeCurves = true
+): YearlyPattern | null {
+  if (dailyBars.length < 10) return null;
+
+  const sDoy = monthDayToDoy(startMonth, startDay);
+  const eDoy = monthDayToDoy(endMonth, endDay);
+  const wrapsYear = eDoy <= sDoy;
+  const durationDays = wrapsYear ? 365 - sDoy + eDoy : eDoy - sDoy;
+  if (durationDays < 1) return null;
+
+  const years = computeAvailableYears(dailyBars);
+  const yearResults: YearOutcome[] = [];
+
+  for (const year of years) {
+    const clampedStartDay =
+      startMonth === 2 && startDay === 29 && !(year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0))
+        ? 28
+        : startDay;
+    const endYear = wrapsYear ? year + 1 : year;
+    const clampedEndDay =
+      endMonth === 2 && endDay === 29 && !(endYear % 4 === 0 && (endYear % 100 !== 0 || endYear % 400 === 0))
+        ? 28
+        : endDay;
+
+    const targetStart = Math.floor(Date.UTC(year, startMonth - 1, clampedStartDay) / DAY_MS);
+    const targetEnd = Math.floor(Date.UTC(endYear, endMonth - 1, clampedEndDay) / DAY_MS);
+
+    // Для входа ищем ближайший торговый день вперёд (макс 6 дн на случай новогодних праздников)
+    let entryIdx = findBarAtOrAfter(dailyBars, targetStart, 6);
+    if (entryIdx === -1) {
+      entryIdx = findBarAtOrBefore(dailyBars, targetStart, 5);
+    }
+    // Для выхода — ближайший торговый день назад (или вперёд при праздниках)
+    let exitIdx = findBarAtOrBefore(dailyBars, targetEnd, 6);
+    if (exitIdx === -1) {
+      exitIdx = findBarAtOrAfter(dailyBars, targetEnd, 5);
+    }
+
+    if (entryIdx === -1 || exitIdx === -1 || exitIdx <= entryIdx) continue;
+
+    // Отсеиваем явно неполные окна (например, конец текущего года без выхода)
+    const actualSpan = dailyBars[exitIdx].utcDayNum - dailyBars[entryIdx].utcDayNum;
+    if (actualSpan < Math.max(1, durationDays * 0.55)) continue;
+
+    const entryBar = dailyBars[entryIdx];
+    const exitBar = dailyBars[exitIdx];
+    const entryPrice = entryBar.close;
+    const exitPrice = exitBar.close;
+    if (entryPrice <= 0) continue;
+
+    const returnPct = ((exitPrice - entryPrice) / entryPrice) * 100;
+
+    let maxHigh = entryPrice;
+    let minLow = entryPrice;
+    for (let k = entryIdx + 1; k <= exitIdx; k++) {
+      if (dailyBars[k].high > maxHigh) maxHigh = dailyBars[k].high;
+      if (dailyBars[k].low < minLow) minLow = dailyBars[k].low;
+    }
+
+    let mfePct = 0;
+    let maePct = 0;
+    if (direction === 'up') {
+      mfePct = Math.max(0, ((maxHigh - entryPrice) / entryPrice) * 100);
+      maePct = Math.min(0, ((minLow - entryPrice) / entryPrice) * 100);
+    } else {
+      mfePct = Math.max(0, ((entryPrice - minLow) / entryPrice) * 100);
+      maePct = Math.min(0, ((entryPrice - maxHigh) / entryPrice) * 100);
+    }
+
+    const matchedThreshold =
+      direction === 'up' ? returnPct >= thresholdPct : returnPct <= -thresholdPct;
+    const isDirectionPositive = direction === 'up' ? returnPct > 0 : returnPct < 0;
+
+    const curve: Array<{ dayOffset: number; pct: number }> = [];
+    if (includeCurves) {
+      for (let k = entryIdx; k <= exitIdx; k++) {
+        curve.push({
+          dayOffset: dailyBars[k].utcDayNum - entryBar.utcDayNum,
+          pct: Number((((dailyBars[k].close - entryPrice) / entryPrice) * 100).toFixed(2)),
+        });
+      }
+    }
+
+    yearResults.push({
+      year,
+      entryTime: entryBar.time,
+      exitTime: exitBar.time,
+      entryDateLabel: entryBar.dateLabel,
+      exitDateLabel: exitBar.dateLabel,
+      entryIndex: entryBar.sourceStartIndex,
+      exitIndex: exitBar.sourceEndIndex,
+      entryPrice,
+      exitPrice,
+      returnPct,
+      mfePct,
+      maePct,
+      matchedThreshold,
+      isDirectionPositive,
+      curve,
+    });
+  }
+
+  if (yearResults.length === 0) return null;
+
+  const yearsTotal = yearResults.length;
+  const yearsMatched = yearResults.filter((r) => r.matchedThreshold).length;
+  const yearsPositiveDir = yearResults.filter((r) => r.isDirectionPositive).length;
+  const returns = yearResults.map((r) => r.returnPct);
+  const mfes = yearResults.map((r) => r.mfePct);
+  const maes = yearResults.map((r) => r.maePct);
+
+  const avgReturnPct = returns.reduce((a, b) => a + b, 0) / yearsTotal;
+  const medianReturnPct = median(returns);
+  const avgMfePct = mfes.reduce((a, b) => a + b, 0) / yearsTotal;
+  const maxMfePct = Math.max(...mfes);
+  const avgMaePct = maes.reduce((a, b) => a + b, 0) / yearsTotal;
+  const worstMaePct = Math.min(...maes);
+
+  const minReturnPct = Math.min(...returns);
+  const maxReturnPct = Math.max(...returns);
+
+  const bestObj = yearResults.reduce((best, r) =>
+    direction === 'up'
+      ? r.returnPct > best.returnPct ? r : best
+      : r.returnPct < best.returnPct ? r : best
+  );
+  const worstObj = yearResults.reduce((worst, r) =>
+    direction === 'up'
+      ? r.returnPct < worst.returnPct ? r : worst
+      : r.returnPct > worst.returnPct ? r : worst
+  );
+
+  const absAvgDirRet = direction === 'up' ? avgReturnPct : -avgReturnPct;
+  const absAvgMae = Math.abs(avgMaePct);
+  const profitToMaeRatio = absAvgMae > 0.05 ? Math.max(0, absAvgDirRet / absAvgMae) : absAvgDirRet > 0 ? 9.9 : 0;
+
+  return {
+    id: `yp-${direction}-${startMonth}-${startDay}-${endMonth}-${endDay}`,
+    startMonth,
+    startDay,
+    endMonth,
+    endDay,
+    durationDays,
+    label: `${formatMonthDayRu(startMonth, startDay)} — ${formatMonthDayRu(endMonth, endDay)}`,
+    direction,
+    yearsTotal,
+    yearsMatched,
+    yearsPositiveDir,
+    hitRatePct: (yearsMatched / yearsTotal) * 100,
+    positiveRatePct: (yearsPositiveDir / yearsTotal) * 100,
+    avgReturnPct,
+    medianReturnPct,
+    avgMfePct,
+    maxMfePct,
+    avgMaePct,
+    worstMaePct,
+    minReturnPct,
+    maxReturnPct,
+    bestYear: bestObj.year,
+    worstYear: worstObj.year,
+    profitToMaeRatio,
+    yearResults,
+  };
+}
+
+function windowOverlap(a: YearlyPattern, b: YearlyPattern): number {
+  if (a.direction !== b.direction) return 0;
+  const expand = (p: YearlyPattern): Set<number> => {
+    const s = monthDayToDoy(p.startMonth, p.startDay);
+    const set = new Set<number>();
+    for (let d = 0; d <= p.durationDays; d++) {
+      set.add((s + d) % 365);
+    }
+    return set;
+  };
+  const sa = expand(a);
+  const sb = expand(b);
+  let inter = 0;
+  for (const d of sa) {
+    if (sb.has(d)) inter++;
+  }
+  const minSize = Math.min(sa.size, sb.size);
+  return minSize > 0 ? inter / minSize : 0;
+}
+
+/**
+ * Быстрый автопоиск всех календарных окон год-к-году с предрасчитанной дневной матрицей цен
+ */
+export function scanYearlyPatterns(
+  dailyBars: DailyBar[],
+  scanParams: YearlyScanParams,
+  thresholdPct: number,
+  directionFilter: DirectionFilter
+): YearlyPattern[] {
+  const years = computeAvailableYears(dailyBars);
+  const minYears = Math.max(2, scanParams.minYears);
+  if (years.length < minYears || dailyBars.length < 30) return [];
+
+  const minDur = Math.max(3, Math.min(180, Math.round(scanParams.minDurationDays)));
+  const maxDur = Math.max(minDur, Math.min(180, Math.round(scanParams.maxDurationDays)));
+  const minHitRate = Math.max(0, Math.min(100, scanParams.minHitRatePct));
+
+  // Строим таблицу close[yearIdx][doy] с прямым заполнением пропущенных выходных (вперёд до 5 дней)
+  const yearCount = years.length;
+  const yearToIdx = new Map<number, number>();
+  years.forEach((y, i) => yearToIdx.set(y, i));
+
+  // Двумерный плоский массив цен закрытия по (year, doy) для мгновенного перебора O(1)
+  const closeGrid = new Float64Array(yearCount * 365).fill(NaN);
+  // Для учёта переходов через год объединим все годы в единую ленту длины yearCount*365
+  const byDayNum = new Map<number, number>();
+  for (const b of dailyBars) {
+    byDayNum.set(b.utcDayNum, b.close);
+  }
+
+  for (let yi = 0; yi < yearCount; yi++) {
+    const year = years[yi];
+    for (let doy = 0; doy < 365; doy++) {
+      const { month, day } = doyToMonthDay(doy);
+      const dayNum = Math.floor(Date.UTC(year, month - 1, day) / DAY_MS);
+      let price = byDayNum.get(dayNum);
+      if (price === undefined) {
+        // Ищем ближайший торговый день назад (до 5 дней — выходные/праздники)
+        for (let drift = 1; drift <= 5; drift++) {
+          const prev = byDayNum.get(dayNum - drift);
+          if (prev !== undefined) {
+            price = prev;
+            break;
+          }
+        }
+        if (price === undefined) {
+          for (let drift = 1; drift <= 5; drift++) {
+            const nxt = byDayNum.get(dayNum + drift);
+            if (nxt !== undefined) {
+              price = nxt;
+              break;
+            }
+          }
+        }
+      }
+      if (price !== undefined && price > 0) {
+        closeGrid[yi * 365 + doy] = price;
+      }
+    }
+  }
+
+  // Адаптивный шаг перебора, чтобы даже на диапазоне 5–180 дней и 15 годах расчёт шёл <100ms
+  const durSpan = maxDur - minDur + 1;
+  const durStep = durSpan > 80 ? 3 : durSpan > 35 ? 2 : 1;
+  const startStep = durSpan > 100 ? 2 : 1;
+
+  const directions: Array<'up' | 'down'> =
+    directionFilter === 'both' ? ['up', 'down'] : [directionFilter];
+
+  interface Candidate {
+    sDoy: number;
+    dur: number;
+    direction: 'up' | 'down';
+    total: number;
+    matched: number;
+    hitRate: number;
+    avgRet: number;
+  }
+
+  const candidates: Candidate[] = [];
+
+  for (const dir of directions) {
+    for (let sDoy = 0; sDoy < 365; sDoy += startStep) {
+      for (let dur = minDur; dur <= maxDur; dur += durStep) {
+        const eDoy = (sDoy + dur) % 365;
+        const wraps = sDoy + dur >= 365;
+
+        let total = 0;
+        let matched = 0;
+        let sumRet = 0;
+
+        for (let yi = 0; yi < yearCount; yi++) {
+          const entry = closeGrid[yi * 365 + sDoy];
+          if (Number.isNaN(entry)) continue;
+
+          let exit = NaN;
+          if (!wraps) {
+            exit = closeGrid[yi * 365 + eDoy];
+          } else {
+            // Переход на следующий год
+            if (yi + 1 < yearCount && years[yi + 1] === years[yi] + 1) {
+              exit = closeGrid[(yi + 1) * 365 + eDoy];
+            }
+          }
+          if (Number.isNaN(exit)) continue;
+
+          const ret = ((exit - entry) / entry) * 100;
+          total++;
+          sumRet += ret;
+          if (dir === 'up' ? ret >= thresholdPct : ret <= -thresholdPct) {
+            matched++;
+          }
+        }
+
+        if (total < minYears || matched === 0) continue;
+        const hitRate = (matched / total) * 100;
+        if (hitRate < minHitRate) continue;
+
+        candidates.push({
+          sDoy,
+          dur,
+          direction: dir,
+          total,
+          matched,
+          hitRate,
+          avgRet: sumRet / total,
+        });
+      }
+    }
+  }
+
+  // Сортируем кандидатов по надёжности (hitRate), количеству совпадений и средней доходности в целевую сторону
+  candidates.sort((a, b) => {
+    if (Math.abs(b.hitRate - a.hitRate) > 0.01) return b.hitRate - a.hitRate;
+    if (b.matched !== a.matched) return b.matched - a.matched;
+    const aDirRet = a.direction === 'up' ? a.avgRet : -a.avgRet;
+    const bDirRet = b.direction === 'up' ? b.avgRet : -b.avgRet;
+    return bDirRet - aDirRet;
+  });
+
+  // Выбираем лучшие кандидаты и пересчитываем для них ТОЧНЫЕ MFE / MAE / кривые по реальным барам
+  const limitToEval = scanParams.deduplicate ? Math.min(candidates.length, 320) : Math.min(candidates.length, 80);
+  const results: YearlyPattern[] = [];
+
+  for (let i = 0; i < limitToEval; i++) {
+    const c = candidates[i];
+    const startMd = doyToMonthDay(c.sDoy);
+    const endMd = doyToMonthDay(c.sDoy + c.dur);
+    const full = evaluateDateWindow(
+      dailyBars,
+      startMd.month,
+      startMd.day,
+      endMd.month,
+      endMd.day,
+      thresholdPct,
+      c.direction,
+      false
+    );
+    if (!full) continue;
+    if (full.yearsTotal < minYears || full.hitRatePct < minHitRate) continue;
+
+    if (scanParams.deduplicate) {
+      const overlapsExisting = results.some((existing) => windowOverlap(existing, full) > 0.55);
+      if (overlapsExisting) continue;
+    }
+
+    results.push(full);
+    if (results.length >= 60) break;
+  }
+
+  return results.sort((a, b) => {
+    if (Math.abs(b.hitRatePct - a.hitRatePct) > 0.01) return b.hitRatePct - a.hitRatePct;
+    if (b.yearsMatched !== a.yearsMatched) return b.yearsMatched - a.yearsMatched;
+    const aScore = a.direction === 'up' ? a.avgReturnPct : -a.avgReturnPct;
+    const bScore = b.direction === 'up' ? b.avgReturnPct : -b.avgReturnPct;
+    return bScore - aScore;
+  });
+}

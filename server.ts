@@ -628,6 +628,369 @@ app.post('/api/candles', async (req: Request, res: Response) => {
   }
 });
 
+interface RawAllFuture extends RawFuture {
+  basicAssetSize?: Quotation;
+  firstTradeDate?: string;
+}
+
+interface IndexedFuture extends NormalizedInstrument {
+  basicAssetSizeNum: number;
+  expirationMs: number;
+  isPerpetual: boolean;
+}
+
+let allFuturesCache: { data: IndexedFuture[]; expiresAt: number } | null = null;
+const continuousCache = new Map<string, { data: unknown; expiresAt: number }>();
+
+async function loadAllFuturesIncludingExpired(): Promise<IndexedFuture[]> {
+  if (allFuturesCache && Date.now() < allFuturesCache.expiresAt) {
+    return allFuturesCache.data;
+  }
+
+  const res = await callTInvest<{ instruments?: RawAllFuture[] }>(
+    'tinkoff.public.invest.api.contract.v1.InstrumentsService/Futures',
+    { instrumentStatus: 'INSTRUMENT_STATUS_ALL' }
+  );
+
+  const items: IndexedFuture[] = [];
+  for (const f of res.instruments ?? []) {
+    if (!f.uid || !f.ticker) continue;
+    const expMs = f.expirationDate ? Date.parse(f.expirationDate) : 0;
+    const isPerpetual = !expMs || expMs > Date.now() + 5 * 365 * DAY_MS || /(RUBF|MOEXF)$/i.test(f.ticker);
+    items.push({
+      uid: f.uid,
+      figi: f.figi ?? f.uid,
+      ticker: f.ticker,
+      name: f.name ?? f.ticker,
+      type: 'future',
+      currency: (f.currency ?? 'rub').toUpperCase(),
+      lot: Number(f.lot ?? 1),
+      classCode: f.classCode ?? 'SPBFUT',
+      exchange: f.exchange ?? 'FORTS',
+      expirationDate: f.expirationDate,
+      basicAsset: f.basicAsset ?? '',
+      basicAssetSizeNum: parseQuotation(f.basicAssetSize),
+      expirationMs: Number.isFinite(expMs) ? expMs : 0,
+      isPerpetual,
+    });
+  }
+
+  allFuturesCache = { data: items, expiresAt: Date.now() + 15 * 60 * 1000 };
+  return items;
+}
+
+function tickerRootPrefix(ticker: string): string {
+  // У квартальных/месячных фьючерсов MOEX суффикс вида H6, M5, U4, Z3 (буква месяца + цифра года)
+  const m = ticker.match(/^([A-Za-z]+?)[FGHJKMNQUVXZ]\d$/);
+  return m ? m[1] : ticker;
+}
+
+app.post('/api/futures/continuous', async (req: Request, res: Response) => {
+  try {
+    const body = req.body as {
+      instrumentId?: unknown;
+      from?: unknown;
+      to?: unknown;
+    };
+
+    const instrumentId = typeof body.instrumentId === 'string' ? body.instrumentId.trim() : '';
+    const fromRaw = typeof body.from === 'string' ? body.from : '';
+    const toRaw = typeof body.to === 'string' ? body.to : '';
+
+    if (!/^[A-Za-z0-9_-]{4,64}$/.test(instrumentId)) {
+      res.status(400).json({ error: 'Некорректный идентификатор фьючерса.', code: 'BAD_REQUEST' });
+      return;
+    }
+
+    const fromMs = Date.parse(fromRaw);
+    const toMs = Date.parse(toRaw);
+    if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || fromMs >= toMs) {
+      res.status(400).json({ error: 'Некорректный диапазон дат.', code: 'BAD_REQUEST' });
+      return;
+    }
+
+    const nowMs = Date.now();
+    const clampedToMs = Math.min(toMs, nowMs);
+    const clampedFromMs = Math.max(fromMs, clampedToMs - 15 * 365 * DAY_MS);
+
+    const cacheKey = `cont|${instrumentId}|${Math.floor(clampedFromMs / DAY_MS)}|${Math.floor(clampedToMs / DAY_MS)}`;
+    const cached = continuousCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      res.json(cached.data);
+      return;
+    }
+
+    const allFutures = await loadAllFuturesIncludingExpired();
+    const anchor = allFutures.find((f) => f.uid === instrumentId || f.figi === instrumentId);
+
+    if (!anchor) {
+      res.status(404).json({ error: 'Фьючерсный контракт не найден в справочнике Т-Инвестиции.', code: 'NOT_FOUND' });
+      return;
+    }
+
+    // Вечные фьючерсы не нуждаются в склейке — загружаем их историю напрямую
+    if (anchor.isPerpetual) {
+      const candleMap = new Map<string, NormalizedCandle>();
+      let cursor = clampedFromMs;
+      let chunkIdx = 0;
+      while (cursor < clampedToMs && chunkIdx < 4) {
+        const next = Math.min(cursor + 5 * 365 * DAY_MS, clampedToMs);
+        const data = await callTInvest<{ candles?: RawCandle[] }>(
+          'tinkoff.public.invest.api.contract.v1.MarketDataService/GetCandles',
+          {
+            instrumentId: anchor.uid,
+            from: new Date(cursor).toISOString(),
+            to: new Date(next).toISOString(),
+            interval: 'CANDLE_INTERVAL_DAY',
+          }
+        );
+        for (const c of data.candles ?? []) {
+          if (!c.time) continue;
+          const open = parseQuotation(c.open);
+          const high = parseQuotation(c.high);
+          const low = parseQuotation(c.low);
+          const close = parseQuotation(c.close);
+          if (open <= 0 || high <= 0 || low <= 0 || close <= 0) continue;
+          candleMap.set(c.time, {
+            time: c.time,
+            open,
+            high,
+            low,
+            close,
+            volume: Number(c.volume ?? 0) || 0,
+          });
+        }
+        cursor = next;
+        chunkIdx++;
+      }
+      const candles = Array.from(candleMap.values()).sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
+      const payload = {
+        candles,
+        truncated: false,
+        stitchMeta: {
+          basicAsset: anchor.basicAsset || anchor.ticker,
+          contractsCount: 1,
+          adjusted: false,
+          contracts: [
+            {
+              ticker: anchor.ticker,
+              from: candles[0]?.time ?? '',
+              to: candles[candles.length - 1]?.time ?? '',
+              barsCount: candles.length,
+            },
+          ],
+        },
+      };
+      continuousCache.set(cacheKey, { data: payload, expiresAt: Date.now() + 10 * 60 * 1000 });
+      res.json(payload);
+      return;
+    }
+
+    const anchorRoot = tickerRootPrefix(anchor.ticker);
+    const anchorBasic = anchor.basicAsset?.toLowerCase() ?? '';
+
+    // Подбираем ту же серию (совпадает базовый актив + валюта + класс + размер контракта/корень тикера)
+    const family = allFutures
+      .filter((f) => {
+        if (f.isPerpetual) return false;
+        if (f.classCode !== anchor.classCode) return false;
+        if (f.currency !== anchor.currency) return false;
+        if (f.expirationMs < clampedFromMs - 45 * DAY_MS) return false;
+        if (f.expirationMs > nowMs + 160 * DAY_MS) return false;
+
+        const sameRoot = tickerRootPrefix(f.ticker) === anchorRoot;
+        const sameBasic = anchorBasic && f.basicAsset?.toLowerCase() === anchorBasic;
+        const sameSize =
+          anchor.basicAssetSizeNum <= 0 ||
+          f.basicAssetSizeNum <= 0 ||
+          Math.abs(f.basicAssetSizeNum - anchor.basicAssetSizeNum) < 0.001;
+
+        return sameRoot && (!anchorBasic || sameBasic) && sameSize;
+      })
+      .sort((a, b) => a.expirationMs - b.expirationMs);
+
+    // Ограничиваем максимальное число контрактов, чтобы не упереться в лимит запросов API
+    const selected = family.length > 48 ? family.slice(family.length - 48) : family;
+    if (selected.length === 0) {
+      res.status(404).json({ error: 'Не найдено архивных серий для склейки.', code: 'NOT_FOUND' });
+      return;
+    }
+
+    interface ContractSlice {
+      ticker: string;
+      expirationMs: number;
+      candles: NormalizedCandle[];
+    }
+
+    const slices: ContractSlice[] = [];
+    for (let i = 0; i < selected.length; i++) {
+      const f = selected[i];
+      const prevExp = i > 0 ? selected[i - 1].expirationMs : clampedFromMs;
+      // Берём небольшой нахлёст (12 дней) для расчёта точного коэффициента склейки на стыке
+      const segFrom = Math.max(clampedFromMs - 14 * DAY_MS, prevExp - 14 * DAY_MS, f.expirationMs - 240 * DAY_MS);
+      const segTo = Math.min(nowMs, f.expirationMs + 2 * DAY_MS);
+      if (segFrom >= segTo) continue;
+
+      try {
+        const data = await callTInvest<{ candles?: RawCandle[] }>(
+          'tinkoff.public.invest.api.contract.v1.MarketDataService/GetCandles',
+          {
+            instrumentId: f.uid,
+            from: new Date(segFrom).toISOString(),
+            to: new Date(segTo).toISOString(),
+            interval: 'CANDLE_INTERVAL_DAY',
+          }
+        );
+
+        const cmap = new Map<string, NormalizedCandle>();
+        for (const c of data.candles ?? []) {
+          if (!c.time) continue;
+          const open = parseQuotation(c.open);
+          const high = parseQuotation(c.high);
+          const low = parseQuotation(c.low);
+          const close = parseQuotation(c.close);
+          if (open <= 0 || high <= 0 || low <= 0 || close <= 0) continue;
+          cmap.set(c.time, {
+            time: c.time,
+            open,
+            high,
+            low,
+            close,
+            volume: Number(c.volume ?? 0) || 0,
+          });
+        }
+        const sorted = Array.from(cmap.values()).sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
+        if (sorted.length > 0) {
+          slices.push({ ticker: f.ticker, expirationMs: f.expirationMs, candles: sorted });
+        }
+      } catch (err) {
+        // Если отдельный старый архивный контракт вернул 404/пусто — пропускаем его без срыва всей склейки
+        if (err instanceof TInvestError && (err.code === 'TOKEN_INVALID' || err.code === 'SSL_ERROR' || err.code === 'TOKEN_MISSING')) {
+          throw err;
+        }
+      }
+
+      if (i < selected.length - 1) {
+        await sleep(35);
+      }
+    }
+
+    if (slices.length === 0) {
+      res.status(404).json({ error: 'API Т-Инвестиции не вернул исторических свечей по сериям этого фьючерса.', code: 'NOT_FOUND' });
+      return;
+    }
+
+    // Обратная пропорциональная склейка (Backward Ratio Adjustment) от самого свежего контракта к старым
+    const dayKey = (iso: string) => iso.slice(0, 10);
+    let currentFactor = 1;
+    const mergedMap = new Map<string, NormalizedCandle>();
+    const contractInfos: Array<{ ticker: string; from: string; to: string; barsCount: number }> = [];
+
+    // Идём с конца (от последнего контракта к первому)
+    let nextCutoffMs = Number.MAX_SAFE_INTEGER;
+    let nextSliceMap = new Map<string, NormalizedCandle>();
+
+    for (let i = slices.length - 1; i >= 0; i--) {
+      const slice = slices[i];
+      let sliceRolloverMs = nextCutoffMs;
+
+      if (i < slices.length - 1 && nextSliceMap.size > 0) {
+        // Ищем последний общий торговый день для расчёта точного ratio = newClose / oldClose
+        let overlapOld: NormalizedCandle | null = null;
+        let overlapNew: NormalizedCandle | null = null;
+        for (let k = slice.candles.length - 1; k >= 0; k--) {
+          const oldC = slice.candles[k];
+          const newC = nextSliceMap.get(dayKey(oldC.time));
+          if (newC && oldC.close > 0) {
+            overlapOld = oldC;
+            overlapNew = newC;
+            break;
+          }
+        }
+
+        if (overlapOld && overlapNew) {
+          const ratio = overlapNew.close / overlapOld.close;
+          if (Number.isFinite(ratio) && ratio > 0.4 && ratio < 2.5) {
+            currentFactor *= ratio;
+          }
+          sliceRolloverMs = Date.parse(overlapOld.time);
+        } else {
+          // Фоллбэк: состыковать по последней свече старого и первой свече нового
+          const oldestNew = Array.from(nextSliceMap.values()).sort(
+            (a, b) => Date.parse(a.time) - Date.parse(b.time)
+          )[0];
+          const lastOld = slice.candles[slice.candles.length - 1];
+          if (oldestNew && lastOld && lastOld.close > 0) {
+            const ratio = oldestNew.open / lastOld.close;
+            if (Number.isFinite(ratio) && ratio > 0.4 && ratio < 2.5) {
+              currentFactor *= ratio;
+            }
+            sliceRolloverMs = Date.parse(oldestNew.time) - 1;
+          }
+        }
+      }
+
+      const usedCandles: NormalizedCandle[] = [];
+      for (const c of slice.candles) {
+        const ms = Date.parse(c.time);
+        if (ms < clampedFromMs) continue;
+        if (i < slices.length - 1 && ms >= sliceRolloverMs) continue;
+        const adj: NormalizedCandle = {
+          time: c.time,
+          open: c.open * currentFactor,
+          high: c.high * currentFactor,
+          low: c.low * currentFactor,
+          close: c.close * currentFactor,
+          volume: c.volume,
+        };
+        mergedMap.set(dayKey(c.time), adj);
+        usedCandles.push(adj);
+      }
+
+      if (usedCandles.length > 0) {
+        contractInfos.push({
+          ticker: slice.ticker,
+          from: usedCandles[0].time,
+          to: usedCandles[usedCandles.length - 1].time,
+          barsCount: usedCandles.length,
+        });
+      }
+
+      // Запоминаем карту не-скорректированных свечей текущего контракта для расчёта ratio со следующим более старым
+      nextSliceMap = new Map<string, NormalizedCandle>();
+      for (const c of slice.candles) nextSliceMap.set(dayKey(c.time), c);
+      nextCutoffMs = Math.min(nextCutoffMs, slice.candles[0] ? Date.parse(slice.candles[0].time) : nextCutoffMs);
+    }
+
+    contractInfos.reverse();
+    const candles = Array.from(mergedMap.values()).sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
+
+    if (continuousCache.size >= 15) {
+      const oldestKey = continuousCache.keys().next().value;
+      if (oldestKey) continuousCache.delete(oldestKey);
+    }
+
+    const payload = {
+      candles,
+      truncated: family.length > 48,
+      stitchMeta: {
+        basicAsset: anchor.basicAsset || anchorRoot,
+        contractsCount: contractInfos.length,
+        adjusted: contractInfos.length > 1,
+        contracts: contractInfos,
+      },
+    };
+    continuousCache.set(cacheKey, { data: payload, expiresAt: Date.now() + 10 * 60 * 1000 });
+    res.json(payload);
+  } catch (err) {
+    if (err instanceof TInvestError) {
+      res.status(err.status).json({ error: err.message, code: err.code });
+      return;
+    }
+    res.status(502).json({ error: 'Не удалось выполнить склейку серий фьючерсов.', code: 'UNKNOWN' });
+  }
+});
+
 // JSON 404 для неизвестных /api/* маршрутов
 app.use('/api', (_req: Request, res: Response) => {
   res.status(404).json({ error: 'API endpoint not found' });

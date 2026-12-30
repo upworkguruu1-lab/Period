@@ -6,6 +6,7 @@ import type {
   CandleIntervalKey,
   DetectionMode,
   DirectionFilter,
+  FuturesHistoryMode,
   Instrument,
   InstrumentType,
 } from '../types/market';
@@ -29,6 +30,8 @@ interface SidebarProps {
   onLookbackDaysChange: (days: number) => void;
   params: AnalysisParams;
   onParamsChange: (next: AnalysisParams) => void;
+  futuresHistoryMode: FuturesHistoryMode;
+  onFuturesHistoryModeChange: (mode: FuturesHistoryMode) => void;
   onUploadCsv: (file: File) => void;
   onReloadCandles: () => void;
   candlesLoading: boolean;
@@ -44,9 +47,11 @@ const LOOKBACK_PRESETS = [
   { label: '1г', days: 365 },
   { label: '3г', days: 1095 },
   { label: '5л', days: 1825 },
+  { label: '10л', days: 3650 },
+  { label: '15л', days: 5475 },
 ];
 
-const THRESHOLD_PRESETS = [0.5, 1, 2, 3, 5];
+const THRESHOLD_PRESETS = [0.5, 1, 2, 4, 5];
 
 export const Sidebar: React.FC<SidebarProps> = ({
   apiConfigured,
@@ -67,6 +72,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onLookbackDaysChange,
   params,
   onParamsChange,
+  futuresHistoryMode,
+  onFuturesHistoryModeChange,
   onUploadCsv,
   onReloadCandles,
   candlesLoading,
@@ -300,7 +307,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <span>Период загрузки (API)</span>
               <span className="font-mono text-slate-300 tabular-nums">{lookbackDays} дн.</span>
             </div>
-            <div className="grid grid-cols-7 gap-1">
+            <div className="grid grid-cols-5 gap-1">
               {LOOKBACK_PRESETS.map((p) => {
                 const disabled = p.days > currentTf.maxLookbackDays;
                 const active = lookbackDays === p.days;
@@ -322,6 +329,39 @@ export const Sidebar: React.FC<SidebarProps> = ({
               })}
             </div>
           </div>
+
+          {instrumentType === 'future' && !currentTf.isIntraday && (
+            <div className="space-y-1.5 pt-1">
+              <span className="block text-[11px] text-slate-400">История фьючерсов</span>
+              <div className="grid grid-cols-2 gap-1 rounded-md bg-slate-900 p-1">
+                <button
+                  type="button"
+                  onClick={() => onFuturesHistoryModeChange('continuous')}
+                  className={`rounded px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                    futuresHistoryMode === 'continuous'
+                      ? 'bg-slate-800 text-amber-400'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Склеить серии
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onFuturesHistoryModeChange('single')}
+                  className={`rounded px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                    futuresHistoryMode === 'single'
+                      ? 'bg-slate-800 text-slate-100'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Один контракт
+                </button>
+              </div>
+              <p className="text-[10px] leading-snug text-slate-500">
+                Склейка объединяет архивные контракты того же актива для анализа за 5–15 лет.
+              </p>
+            </div>
+          )}
         </section>
 
         <div className="h-px bg-slate-800" />

@@ -5,22 +5,33 @@ import { ClustersView } from './components/ClustersView';
 import { JournalView } from './components/JournalView';
 import { SeasonalityView } from './components/SeasonalityView';
 import { Sidebar } from './components/Sidebar';
+import { YearlyPatternsView } from './components/YearlyPatternsView';
 import { formatPct, runAnalysis } from './lib/analytics';
 import { exportActiveTabCsv, parseCandlesCsv } from './lib/csv';
-import { DEFAULT_ANALYSIS_PARAMS, TIMEFRAME_OPTIONS } from './types/market';
+import { aggregateToDaily, scanYearlyPatterns } from './lib/yearlySeasonality';
+import {
+  DEFAULT_ANALYSIS_PARAMS,
+  DEFAULT_YEARLY_PARAMS,
+  TIMEFRAME_OPTIONS,
+} from './types/market';
 import type {
   AnalysisParams,
   AppTab,
   Candle,
   CandleIntervalKey,
+  FuturesHistoryMode,
   HighlightFocus,
   Instrument,
   InstrumentType,
+  StitchMeta,
+  YearlyScanParams,
 } from './types/market';
 
 const STORAGE_WATCHLIST_KEY = 'mospattern_watchlist_v1';
 const STORAGE_PARAMS_KEY = 'mospattern_params_v1';
 const STORAGE_TF_KEY = 'mospattern_tf_v1';
+const STORAGE_YEARLY_KEY = 'mospattern_yearly_v1';
+const STORAGE_FUT_MODE_KEY = 'mospattern_fut_mode_v1';
 
 function loadJson<T>(key: string, fallback: T): T {
   try {
@@ -34,10 +45,13 @@ function loadJson<T>(key: string, fallback: T): T {
 
 export default function App() {
   const [apiConfigured, setApiConfigured] = useState<boolean | null>(null);
-  const [activeTab, setActiveTab] = useState<AppTab>('chart');
+  const [activeTab, setActiveTab] = useState<AppTab>('yearly');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [instrumentType, setInstrumentType] = useState<InstrumentType>('share');
+  const [futuresHistoryMode, setFuturesHistoryMode] = useState<FuturesHistoryMode>(() =>
+    loadJson<FuturesHistoryMode>(STORAGE_FUT_MODE_KEY, 'continuous')
+  );
   const [searchQuery, setSearchQuery] = useState('');
   const [instruments, setInstruments] = useState<Instrument[]>([]);
   const [instrumentsLoading, setInstrumentsLoading] = useState(false);
@@ -53,7 +67,7 @@ export default function App() {
   );
   const [lookbackDays, setLookbackDays] = useState<number>(() => {
     const savedTf = loadJson<CandleIntervalKey>(STORAGE_TF_KEY, 'CANDLE_INTERVAL_DAY');
-    return TIMEFRAME_OPTIONS.find((t) => t.key === savedTf)?.defaultLookbackDays ?? 1095;
+    return TIMEFRAME_OPTIONS.find((t) => t.key === savedTf)?.defaultLookbackDays ?? 3650;
   });
 
   const [params, setParams] = useState<AnalysisParams>(() => ({
@@ -61,7 +75,13 @@ export default function App() {
     ...loadJson<Partial<AnalysisParams>>(STORAGE_PARAMS_KEY, {}),
   }));
 
+  const [yearlyParams, setYearlyParams] = useState<YearlyScanParams>(() => ({
+    ...DEFAULT_YEARLY_PARAMS,
+    ...loadJson<Partial<YearlyScanParams>>(STORAGE_YEARLY_KEY, {}),
+  }));
+
   const [candles, setCandles] = useState<Candle[]>([]);
+  const [stitchMeta, setStitchMeta] = useState<StitchMeta | null>(null);
   const [candlesLoading, setCandlesLoading] = useState(false);
   const [candlesError, setCandlesError] = useState<string | null>(null);
   const [candlesTruncated, setCandlesTruncated] = useState(false);
@@ -80,28 +100,24 @@ export default function App() {
 
   // Сохранение пользовательских предпочтений в localStorage
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_WATCHLIST_KEY, JSON.stringify(watchlist));
-    } catch {
-      // ignore quota errors
-    }
+    try { localStorage.setItem(STORAGE_WATCHLIST_KEY, JSON.stringify(watchlist)); } catch { /* ignore */ }
   }, [watchlist]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_PARAMS_KEY, JSON.stringify(params));
-    } catch {
-      // ignore
-    }
+    try { localStorage.setItem(STORAGE_PARAMS_KEY, JSON.stringify(params)); } catch { /* ignore */ }
   }, [params]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_TF_KEY, JSON.stringify(timeframe));
-    } catch {
-      // ignore
-    }
+    try { localStorage.setItem(STORAGE_TF_KEY, JSON.stringify(timeframe)); } catch { /* ignore */ }
   }, [timeframe]);
+
+  useEffect(() => {
+    try { localStorage.setItem(STORAGE_YEARLY_KEY, JSON.stringify(yearlyParams)); } catch { /* ignore */ }
+  }, [yearlyParams]);
+
+  useEffect(() => {
+    try { localStorage.setItem(STORAGE_FUT_MODE_KEY, JSON.stringify(futuresHistoryMode)); } catch { /* ignore */ }
+  }, [futuresHistoryMode]);
 
   // Проверка наличия серверного токена Т-Инвестиции
   useEffect(() => {
@@ -142,32 +158,45 @@ export default function App() {
     };
   }, [apiConfigured, instrumentType, searchQuery]);
 
-  // Загрузка исторических свечей по выбранному инструменту
+  // Загрузка исторических свечей (или склеенной серии для фьючерсов)
   const fetchCandles = useCallback(
-    async (inst: Instrument, tf: CandleIntervalKey, days: number) => {
+    async (inst: Instrument, tf: CandleIntervalKey, days: number, futMode: FuturesHistoryMode) => {
       if (inst.source === 'csv') return;
       setCandlesLoading(true);
       setCandlesError(null);
       setCandlesTruncated(false);
+      setStitchMeta(null);
       setFocus(null);
 
       try {
         const to = new Date();
         const from = new Date(to.getTime() - days * 24 * 60 * 60 * 1000);
+        const tfMeta = TIMEFRAME_OPTIONS.find((t) => t.key === tf);
+        const useContinuous = inst.type === 'future' && futMode === 'continuous' && !tfMeta?.isIntraday;
 
-        const res = await fetch('/api/candles', {
+        const endpoint = useContinuous ? '/api/futures/continuous' : '/api/candles';
+        const body = useContinuous
+          ? {
+              instrumentId: inst.uid || inst.figi,
+              from: from.toISOString(),
+              to: to.toISOString(),
+            }
+          : {
+              instrumentId: inst.uid || inst.figi,
+              interval: tf,
+              from: from.toISOString(),
+              to: to.toISOString(),
+            };
+
+        const res = await fetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            instrumentId: inst.uid || inst.figi,
-            interval: tf,
-            from: from.toISOString(),
-            to: to.toISOString(),
-          }),
+          body: JSON.stringify(body),
         });
         const data = (await res.json()) as {
           candles?: Candle[];
           truncated?: boolean;
+          stitchMeta?: StitchMeta;
           error?: string;
         };
         if (!res.ok) {
@@ -176,6 +205,9 @@ export default function App() {
         const loaded = data.candles ?? [];
         setCandles(loaded);
         setCandlesTruncated(Boolean(data.truncated));
+        if (data.stitchMeta) {
+          setStitchMeta(data.stitchMeta);
+        }
         if (loaded.length === 0) {
           setCandlesError('За выбранный период нет доступных свечей по этому инструменту.');
         }
@@ -193,9 +225,9 @@ export default function App() {
     (inst: Instrument) => {
       const apiInst: Instrument = { ...inst, source: 'api' };
       setSelectedInstrument(apiInst);
-      fetchCandles(apiInst, timeframe, lookbackDays);
+      fetchCandles(apiInst, timeframe, lookbackDays, futuresHistoryMode);
     },
-    [fetchCandles, timeframe, lookbackDays]
+    [fetchCandles, timeframe, lookbackDays, futuresHistoryMode]
   );
 
   const handleTimeframeChange = useCallback(
@@ -209,20 +241,30 @@ export default function App() {
         : lookbackDays;
       setLookbackDays(nextDays);
       if (selectedInstrument && selectedInstrument.source !== 'csv') {
-        fetchCandles(selectedInstrument, nextTf, nextDays);
+        fetchCandles(selectedInstrument, nextTf, nextDays, futuresHistoryMode);
       }
     },
-    [lookbackDays, selectedInstrument, fetchCandles]
+    [lookbackDays, selectedInstrument, fetchCandles, futuresHistoryMode]
   );
 
   const handleLookbackChange = useCallback(
     (days: number) => {
       setLookbackDays(days);
       if (selectedInstrument && selectedInstrument.source !== 'csv') {
-        fetchCandles(selectedInstrument, timeframe, days);
+        fetchCandles(selectedInstrument, timeframe, days, futuresHistoryMode);
       }
     },
-    [selectedInstrument, timeframe, fetchCandles]
+    [selectedInstrument, timeframe, fetchCandles, futuresHistoryMode]
+  );
+
+  const handleFuturesModeChange = useCallback(
+    (nextMode: FuturesHistoryMode) => {
+      setFuturesHistoryMode(nextMode);
+      if (selectedInstrument && selectedInstrument.type === 'future' && selectedInstrument.source !== 'csv') {
+        fetchCandles(selectedInstrument, timeframe, lookbackDays, nextMode);
+      }
+    },
+    [selectedInstrument, timeframe, lookbackDays, fetchCandles]
   );
 
   const handleToggleWatchlist = useCallback((inst: Instrument) => {
@@ -252,10 +294,11 @@ export default function App() {
           source: 'csv',
         });
         setCandles(parsed);
+        setStitchMeta(null);
         setCandlesError(null);
         setCandlesTruncated(false);
         setFocus(null);
-        setActiveTab('chart');
+        setActiveTab('yearly');
         showToast(`Загружено ${parsed.length} свечей из ${file.name}`);
       } catch (err) {
         setCandlesError((err as Error).message);
@@ -269,6 +312,16 @@ export default function App() {
     return runAnalysis(candles, params);
   }, [candles, params]);
 
+  const dailyBars = useMemo(() => {
+    if (candles.length === 0) return [];
+    return aggregateToDaily(candles);
+  }, [candles]);
+
+  const yearlyPatterns = useMemo(() => {
+    if (dailyBars.length < 30) return [];
+    return scanYearlyPatterns(dailyBars, yearlyParams, params.thresholdPct, params.direction);
+  }, [dailyBars, yearlyParams, params.thresholdPct, params.direction]);
+
   const handleFocusOnChart = useCallback((nextFocus: HighlightFocus) => {
     setFocus(nextFocus);
     setActiveTab('chart');
@@ -276,18 +329,26 @@ export default function App() {
 
   const handleExport = () => {
     if (!analysis || !selectedInstrument) return;
-    exportActiveTabCsv(selectedInstrument.ticker, activeTab, analysis);
+    exportActiveTabCsv(
+      selectedInstrument.ticker,
+      activeTab,
+      analysis,
+      yearlyPatterns,
+      params.thresholdPct
+    );
     showToast('Файл CSV сохранён');
   };
 
   const navTabs: Array<{ id: AppTab; label: string }> = [
+    { id: 'yearly', label: 'По годам' },
     { id: 'chart', label: 'График' },
-    { id: 'seasonality', label: 'Сезонность' },
+    { id: 'seasonality', label: 'Календарь' },
     { id: 'clusters', label: 'Кластеры' },
     { id: 'journal', label: 'Журнал' },
   ];
 
   const activeTickerLabel = selectedInstrument?.ticker ?? '';
+  const bestYearly = yearlyPatterns[0] ?? null;
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-[#0B1120] text-slate-100">
@@ -308,7 +369,7 @@ export default function App() {
           </span>
         </div>
 
-        {/* Зона 2: 4 однострочные текстовые вкладки */}
+        {/* Зона 2: 5 однострочных текстовых вкладок */}
         <nav className="flex h-full items-center gap-6 overflow-x-auto">
           {navTabs.map((t) => {
             const active = activeTab === t.id;
@@ -365,9 +426,12 @@ export default function App() {
           onLookbackDaysChange={handleLookbackChange}
           params={params}
           onParamsChange={setParams}
+          futuresHistoryMode={futuresHistoryMode}
+          onFuturesHistoryModeChange={handleFuturesModeChange}
           onUploadCsv={handleUploadCsv}
           onReloadCandles={() =>
-            selectedInstrument && fetchCandles(selectedInstrument, timeframe, lookbackDays)
+            selectedInstrument &&
+            fetchCandles(selectedInstrument, timeframe, lookbackDays, futuresHistoryMode)
           }
           candlesLoading={candlesLoading}
           isOpenMobile={mobileMenuOpen}
@@ -378,12 +442,17 @@ export default function App() {
           {/* Состояние загрузки */}
           {candlesLoading && (
             <div className="space-y-4">
-              <div className="h-[460px] rounded-lg border border-slate-800 bg-[#111827] animate-pulse" />
-              <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
-                {[0, 1, 2, 3, 4].map((i) => (
+              <div className="grid grid-cols-2 gap-3 lg:grid-cols-6">
+                {[0, 1, 2, 3, 4, 5].map((i) => (
                   <div key={i} className="h-16 rounded-lg border border-slate-800 bg-[#111827] animate-pulse" />
                 ))}
               </div>
+              <div className="h-[460px] rounded-lg border border-slate-800 bg-[#111827] animate-pulse" />
+              {instrumentType === 'future' && futuresHistoryMode === 'continuous' && (
+                <p className="text-center text-xs text-slate-400">
+                  Загружаем и склеиваем архивные серии фьючерса с поправкой цен — это может занять несколько секунд...
+                </p>
+              )}
             </div>
           )}
 
@@ -416,15 +485,16 @@ export default function App() {
             </div>
           )}
 
-          {/* Начальный экран без выбранных свечей */}
+          {/* Начальный экран */}
           {!candlesLoading && !candlesError && candles.length === 0 && (
             <div className="mx-auto mt-10 max-w-2xl rounded-lg border border-slate-800 bg-[#111827] p-8">
               <h1 className="text-xl font-semibold text-slate-50">
-                Анализ исторических закономерностей MOEX и фьючерсов
+                Повторяющиеся периоды год к году на акциях и фьючерсах
               </h1>
               <p className="mt-2 text-sm leading-relaxed text-slate-400">
-                Терминал находит повторяющиеся движения цены от заданного порога (по умолчанию 2.0%),
-                вычисляет сезонные окна по времени МСК и выделяет кластеры высокой волатильности с подсветкой на графике.
+                Выберите инструмент за последние 10 лет (или включите склейку архивных серий фьючерсов),
+                задайте порог движения — например, <strong className="text-slate-200">4%</strong> — и терминал найдёт календарные окна вроде
+                «27 ноября — 27 декабря», где цена исторически росла или падала из года в год.
               </p>
 
               <div className="mt-6 border-t border-slate-800 pt-5 space-y-4">
@@ -436,21 +506,15 @@ export default function App() {
                     <p className="text-xs leading-relaxed text-slate-400">
                       Добавьте ваш токен только для чтения в панель секретов AI Studio под именем{' '}
                       <span className="font-mono text-amber-400">T_INVEST_API_TOKEN</span> и обновите страницу.
-                      Ключ хранится исключительно на сервере и не передаётся в браузер.
                     </p>
-                    <div className="flex flex-wrap items-center gap-3 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => emptyFileInputRef.current?.click()}
-                        className="inline-flex items-center gap-2 rounded-md bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 transition-colors cursor-pointer"
-                      >
-                        <Upload className="h-3.5 w-3.5" />
-                        Загрузить свой CSV (MOEX / Finam)
-                      </button>
-                      <span className="text-xs text-slate-500">
-                        Колонки: Date, Time, Open, High, Low, Close, Volume
-                      </span>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => emptyFileInputRef.current?.click()}
+                      className="inline-flex items-center gap-2 rounded-md bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 transition-colors cursor-pointer"
+                    >
+                      <Upload className="h-3.5 w-3.5" />
+                      Загрузить свой CSV (за 10+ лет)
+                    </button>
                   </div>
                 ) : (
                   <div className="space-y-3">
@@ -458,7 +522,7 @@ export default function App() {
                       Выберите акцию или фьючерс
                     </h2>
                     <p className="text-xs text-slate-400">
-                      Используйте поиск в левой панели или выберите один из ликвидных инструментов ниже:
+                      Используйте поиск в левой панели или выберите один из ликвидных инструментов:
                     </p>
                     <div className="flex flex-wrap gap-2">
                       {instruments.slice(0, 8).map((inst) => (
@@ -492,17 +556,47 @@ export default function App() {
             </div>
           )}
 
-          {/* Рабочий вид с загруженными свечами и анализом */}
+          {/* Рабочий вид */}
           {!candlesLoading && analysis && selectedInstrument && (
             <div className="space-y-5">
               {candlesTruncated && (
                 <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-200">
-                  Период был автоматически ограничен допустимым числом запросов API Т-Инвестиции для выбранного таймфрейма.
+                  Период был ограничен допустимым числом запросов API Т-Инвестиции для выбранного таймфрейма.
                 </div>
               )}
 
-              {/* Полоса ключевой статистики (единая плоская поверхность с разделителями) */}
+              {/* Полоса ключевой статистики */}
               <div className="grid grid-cols-2 divide-y divide-slate-800 rounded-lg border border-slate-800 bg-[#111827] sm:grid-cols-3 lg:grid-cols-6 lg:divide-x lg:divide-y-0">
+                <div className="px-4 py-3">
+                  <div className="text-[11px] text-slate-400">Окон ≥ {yearlyParams.minHitRatePct}% лет</div>
+                  <div className="mt-1 font-mono text-lg font-semibold text-amber-400 tabular-nums">
+                    {yearlyPatterns.length}
+                  </div>
+                  <div className="text-[11px] font-mono text-slate-500 tabular-nums">
+                    за {analysis.summary.yearsSpan.toFixed(1)} г.
+                  </div>
+                </div>
+
+                <div className="px-4 py-3">
+                  <div className="text-[11px] text-slate-400">Лучший период (год к году)</div>
+                  {bestYearly ? (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('yearly')}
+                      className="mt-1 text-left cursor-pointer group"
+                    >
+                      <div className="text-xs font-semibold text-slate-100 group-hover:text-amber-400 transition-colors whitespace-nowrap">
+                        {bestYearly.label}
+                      </div>
+                      <div className={`text-[11px] font-mono tabular-nums ${bestYearly.direction === 'up' ? 'text-emerald-400' : 'text-rose-400'}`}>
+                        {bestYearly.yearsMatched}/{bestYearly.yearsTotal} ({bestYearly.hitRatePct.toFixed(0)}%) · {formatPct(bestYearly.avgReturnPct)}
+                      </div>
+                    </button>
+                  ) : (
+                    <div className="mt-1 text-xs text-slate-500">Нет совпадений</div>
+                  )}
+                </div>
+
                 <div className="px-4 py-3">
                   <div className="text-[11px] text-slate-400">Импульсов ≥ {params.thresholdPct.toFixed(1)}%</div>
                   <div className="mt-1 flex items-baseline gap-2 font-mono tabular-nums">
@@ -516,17 +610,7 @@ export default function App() {
                 </div>
 
                 <div className="px-4 py-3">
-                  <div className="text-[11px] text-slate-400">Доля свечей</div>
-                  <div className="mt-1 font-mono text-lg font-semibold text-slate-50 tabular-nums">
-                    {analysis.summary.hitRatePct.toFixed(1)}%
-                  </div>
-                  <div className="text-[11px] font-mono text-slate-500 tabular-nums">
-                    из {analysis.summary.totalBars} баров
-                  </div>
-                </div>
-
-                <div className="px-4 py-3">
-                  <div className="text-[11px] text-slate-400">Средний / Медиана</div>
+                  <div className="text-[11px] text-slate-400">Средний / Медиана |ход|</div>
                   <div className="mt-1 font-mono text-lg font-semibold text-slate-50 tabular-nums">
                     {analysis.summary.avgAbsMovePct.toFixed(2)}%
                   </div>
@@ -536,11 +620,9 @@ export default function App() {
                 </div>
 
                 <div className="px-4 py-3">
-                  <div className="text-[11px] text-slate-400">Макс. размах</div>
-                  <div className="mt-1 font-mono text-sm font-semibold tabular-nums">
-                    <span className="text-emerald-400">
-                      {analysis.summary.maxUpPct > 0 ? formatPct(analysis.summary.maxUpPct) : '—'}
-                    </span>
+                  <div className="text-[11px] text-slate-400">Макс. размах свечи</div>
+                  <div className="mt-1 font-mono text-sm font-semibold tabular-nums text-emerald-400">
+                    {analysis.summary.maxUpPct > 0 ? formatPct(analysis.summary.maxUpPct) : '—'}
                   </div>
                   <div className="text-[11px] font-mono tabular-nums text-rose-400">
                     {analysis.summary.maxDownPct < 0 ? formatPct(analysis.summary.maxDownPct) : '—'}
@@ -549,51 +631,31 @@ export default function App() {
 
                 <div className="px-4 py-3">
                   <div className="text-[11px] text-slate-400">Кластеры и ATR</div>
-                  <div className="mt-1 font-mono text-lg font-semibold text-amber-400 tabular-nums">
+                  <div className="mt-1 font-mono text-lg font-semibold text-slate-100 tabular-nums">
                     {analysis.summary.eventClusterCount}
                   </div>
                   <div className="text-[11px] font-mono text-slate-500 tabular-nums">
-                    {analysis.summary.volRegimeCount} реж. · {analysis.summary.clusterCoveragePct.toFixed(0)}% баров
+                    {analysis.summary.volRegimeCount} реж. · {analysis.summary.totalBars} баров
                   </div>
-                </div>
-
-                <div className="px-4 py-3">
-                  <div className="text-[11px] text-slate-400">Сильнейшее окно</div>
-                  {analysis.summary.strongestWindow ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const w = analysis.summary.strongestWindow!;
-                        const latest = w.highlightRanges[w.highlightRanges.length - 1];
-                        handleFocusOnChart({
-                          id: w.id,
-                          label: `${w.label} (${w.hitCount} имп.)`,
-                          ranges: w.highlightRanges.map((r) => ({
-                            startIndex: r.startIndex,
-                            endIndex: r.endIndex,
-                            color: r.direction,
-                          })),
-                          zoomToRange: latest
-                            ? { startIndex: latest.startIndex, endIndex: latest.endIndex }
-                            : undefined,
-                        });
-                      }}
-                      className="mt-1 text-left cursor-pointer group"
-                    >
-                      <div className="text-sm font-semibold text-slate-100 group-hover:text-amber-400 transition-colors truncate max-w-[160px]">
-                        {analysis.summary.strongestWindow.label}
-                      </div>
-                      <div className="text-[11px] font-mono text-amber-400 tabular-nums">
-                        {analysis.summary.strongestWindow.hitRatePct.toFixed(1)}% ({analysis.summary.strongestWindow.hitCount} раз)
-                      </div>
-                    </button>
-                  ) : (
-                    <div className="mt-1 text-sm text-slate-500">Недостаточно данных</div>
-                  )}
                 </div>
               </div>
 
               {/* Контент активной вкладки */}
+              {activeTab === 'yearly' && (
+                <YearlyPatternsView
+                  ticker={activeTickerLabel}
+                  dailyBars={dailyBars}
+                  patterns={yearlyPatterns}
+                  scanParams={yearlyParams}
+                  onScanParamsChange={setYearlyParams}
+                  thresholdPct={params.thresholdPct}
+                  direction={params.direction}
+                  stitchMeta={stitchMeta}
+                  onFocusOnChart={handleFocusOnChart}
+                  onToast={showToast}
+                />
+              )}
+
               {activeTab === 'chart' && (
                 <CandlestickChart
                   candles={candles}

@@ -1,4 +1,5 @@
 export type InstrumentType = 'share' | 'future';
+export type FuturesHistoryMode = 'single' | 'continuous';
 
 export interface Instrument {
   uid: string;
@@ -13,6 +14,20 @@ export interface Instrument {
   expirationDate?: string;
   basicAsset?: string;
   source?: 'api' | 'csv';
+}
+
+export interface StitchContractInfo {
+  ticker: string;
+  from: string;
+  to: string;
+  barsCount: number;
+}
+
+export interface StitchMeta {
+  basicAsset: string;
+  contractsCount: number;
+  contracts: StitchContractInfo[];
+  adjusted: boolean;
 }
 
 export interface Candle {
@@ -53,8 +68,8 @@ export const TIMEFRAME_OPTIONS: TimeframeOption[] = [
   { key: 'CANDLE_INTERVAL_HOUR', label: '1 час', shortLabel: '1ч', isIntraday: true, defaultLookbackDays: 180, maxLookbackDays: 1800 },
   { key: 'CANDLE_INTERVAL_2_HOUR', label: '2 часа', shortLabel: '2ч', isIntraday: true, defaultLookbackDays: 365, maxLookbackDays: 1800 },
   { key: 'CANDLE_INTERVAL_4_HOUR', label: '4 часа', shortLabel: '4ч', isIntraday: true, defaultLookbackDays: 365, maxLookbackDays: 1800 },
-  { key: 'CANDLE_INTERVAL_DAY', label: '1 день', shortLabel: '1д', isIntraday: false, defaultLookbackDays: 1095, maxLookbackDays: 3650 },
-  { key: 'CANDLE_INTERVAL_WEEK', label: '1 неделя', shortLabel: '1нед', isIntraday: false, defaultLookbackDays: 1825, maxLookbackDays: 5475 },
+  { key: 'CANDLE_INTERVAL_DAY', label: '1 день', shortLabel: '1д', isIntraday: false, defaultLookbackDays: 3650, maxLookbackDays: 5475 },
+  { key: 'CANDLE_INTERVAL_WEEK', label: '1 неделя', shortLabel: '1нед', isIntraday: false, defaultLookbackDays: 3650, maxLookbackDays: 5475 },
   { key: 'CANDLE_INTERVAL_MONTH', label: '1 месяц', shortLabel: '1мес', isIntraday: false, defaultLookbackDays: 3650, maxLookbackDays: 7300 },
 ];
 
@@ -83,6 +98,30 @@ export const DEFAULT_ANALYSIS_PARAMS: AnalysisParams = {
   volPercentile: 80,
 };
 
+export interface YearlyScanParams {
+  minDurationDays: number; // 5..120
+  maxDurationDays: number; // 7..180
+  minHitRatePct: number; // 50..100 (default 70)
+  minYears: number; // 2..15 (default 3)
+  deduplicate: boolean;
+  manualStartMonth: number; // 1..12
+  manualStartDay: number; // 1..31
+  manualEndMonth: number; // 1..12
+  manualEndDay: number; // 1..31
+}
+
+export const DEFAULT_YEARLY_PARAMS: YearlyScanParams = {
+  minDurationDays: 10,
+  maxDurationDays: 60,
+  minHitRatePct: 70,
+  minYears: 3,
+  deduplicate: true,
+  manualStartMonth: 11,
+  manualStartDay: 27,
+  manualEndMonth: 12,
+  manualEndDay: 27,
+};
+
 export interface MskParts {
   year: number;
   month: number; // 1..12
@@ -92,6 +131,53 @@ export interface MskParts {
   minute: number;
   dateKey: string; // YYYY-MM-DD
   label: string;
+}
+
+export interface YearOutcome {
+  year: number;
+  entryTime: string;
+  exitTime: string;
+  entryDateLabel: string;
+  exitDateLabel: string;
+  entryIndex: number; // индекс в исходном массиве свечей
+  exitIndex: number;
+  entryPrice: number;
+  exitPrice: number;
+  returnPct: number; // Close -> Close %
+  mfePct: number; // Макс. благоприятный ход % (положительное число)
+  maePct: number; // Макс. просадка % (отрицательное число или 0)
+  matchedThreshold: boolean;
+  isDirectionPositive: boolean;
+  /** Нормализованная кривая по календарным дням внутри окна (день 0 = 0%) */
+  curve: Array<{ dayOffset: number; pct: number }>;
+}
+
+export interface YearlyPattern {
+  id: string;
+  startMonth: number;
+  startDay: number;
+  endMonth: number;
+  endDay: number;
+  durationDays: number;
+  label: string; // например: "27 ноя — 27 дек"
+  direction: 'up' | 'down';
+  yearsTotal: number;
+  yearsMatched: number;
+  yearsPositiveDir: number;
+  hitRatePct: number;
+  positiveRatePct: number;
+  avgReturnPct: number;
+  medianReturnPct: number;
+  avgMfePct: number;
+  maxMfePct: number;
+  avgMaePct: number;
+  worstMaePct: number;
+  minReturnPct: number;
+  maxReturnPct: number;
+  bestYear: number;
+  worstYear: number;
+  profitToMaeRatio: number;
+  yearResults: YearOutcome[];
 }
 
 export interface MoveEvent {
@@ -133,7 +219,6 @@ export interface SeasonalWindow {
   dominantDirection: 'up' | 'down' | 'mixed';
   yearsObserved: number;
   eventIds: string[];
-  /** Индексы свечей (диапазоны) для подсветки всех повторений на графике */
   highlightRanges: Array<{ startIndex: number; endIndex: number; direction: 'up' | 'down' }>;
 }
 
@@ -141,7 +226,6 @@ export interface HeatmapMatrix {
   title: string;
   xLabels: string[];
   yLabels: string[];
-  /** [xIdx, yIdx, hitRatePct, hitCount, totalSamples, avgSignedPct, dominantDir] */
   cells: Array<{
     x: number;
     y: number;
@@ -210,7 +294,7 @@ export interface AnalysisResult {
   byWeekday: SeasonalWindow[];
   byDayOfMonth: SeasonalWindow[];
   byHour: SeasonalWindow[];
-  byDayRange: SeasonalWindow[]; // 1-5, 6-10, 11-15, 16-20, 21-25, 26-31
+  byDayRange: SeasonalWindow[];
   topWindows: SeasonalWindow[];
   primaryHeatmap: HeatmapMatrix;
   secondaryHeatmap: HeatmapMatrix;
@@ -232,4 +316,4 @@ export interface HighlightFocus {
   zoomToRange?: { startIndex: number; endIndex: number };
 }
 
-export type AppTab = 'chart' | 'seasonality' | 'clusters' | 'journal';
+export type AppTab = 'yearly' | 'chart' | 'seasonality' | 'clusters' | 'journal';

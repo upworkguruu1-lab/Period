@@ -1,4 +1,11 @@
-import type { AnalysisResult, Candle, MoveEvent, SeasonalWindow, VolatilityCluster } from '../types/market';
+import type {
+  AnalysisResult,
+  Candle,
+  MoveEvent,
+  SeasonalWindow,
+  VolatilityCluster,
+  YearlyPattern,
+} from '../types/market';
 
 const MAX_CSV_BYTES = 15 * 1024 * 1024;
 
@@ -278,7 +285,89 @@ export function exportSeasonalityCsv(ticker: string, windows: SeasonalWindow[]) 
   triggerDownload(`mospattern_seasonality_${ticker}.csv`, csv);
 }
 
-export function exportActiveTabCsv(ticker: string, tab: string, analysis: AnalysisResult) {
+export function exportYearlyPatternsCsv(ticker: string, patterns: YearlyPattern[], thresholdPct: number) {
+  const header = [
+    'Период',
+    'Дней',
+    'Направление',
+    `Порог %`,
+    'Совпало лет',
+    'Всего лет',
+    'Совпадение %',
+    'Средний итог %',
+    'Медиана %',
+    'Сред. MFE %',
+    'Макс. MFE %',
+    'Сред. MAE %',
+    'Макс. просадка MAE %',
+    'Мин. итог %',
+    'Макс. итог %',
+    'Лучший год',
+    'Худший год',
+  ];
+  const rows = patterns.map((p) => [
+    p.label,
+    p.durationDays,
+    p.direction === 'up' ? 'Рост' : 'Падение',
+    thresholdPct.toFixed(1),
+    p.yearsMatched,
+    p.yearsTotal,
+    p.hitRatePct.toFixed(1),
+    p.avgReturnPct.toFixed(2),
+    p.medianReturnPct.toFixed(2),
+    p.avgMfePct.toFixed(2),
+    p.maxMfePct.toFixed(2),
+    p.avgMaePct.toFixed(2),
+    p.worstMaePct.toFixed(2),
+    p.minReturnPct.toFixed(2),
+    p.maxReturnPct.toFixed(2),
+    p.bestYear,
+    p.worstYear,
+  ]);
+  const csv = [header, ...rows].map((r) => r.map(csvEscape).join(';')).join('\r\n');
+  triggerDownload(`mospattern_yearly_${ticker}.csv`, csv);
+}
+
+export function exportYearOutcomesCsv(ticker: string, pattern: YearlyPattern) {
+  const header = [
+    'Год',
+    'Период',
+    'Дата входа',
+    'Цена входа',
+    'Дата выхода',
+    'Цена выхода',
+    'Итог %',
+    'MFE %',
+    'MAE %',
+    'Цель достигнута',
+  ];
+  const rows = pattern.yearResults.map((r) => [
+    r.year,
+    pattern.label,
+    r.entryDateLabel,
+    r.entryPrice.toFixed(4),
+    r.exitDateLabel,
+    r.exitPrice.toFixed(4),
+    r.returnPct.toFixed(2),
+    r.mfePct.toFixed(2),
+    r.maePct.toFixed(2),
+    r.matchedThreshold ? 'Да' : 'Нет',
+  ]);
+  const csv = [header, ...rows].map((r) => r.map(csvEscape).join(';')).join('\r\n');
+  triggerDownload(`mospattern_${ticker}_${pattern.startMonth}-${pattern.startDay}_${pattern.endMonth}-${pattern.endDay}.csv`, csv);
+}
+
+export function exportActiveTabCsv(
+  ticker: string,
+  tab: string,
+  analysis: AnalysisResult,
+  yearlyPatterns?: YearlyPattern[],
+  thresholdPct = 2.0
+) {
+  if (tab === 'yearly' && yearlyPatterns) {
+    exportYearlyPatternsCsv(ticker, yearlyPatterns, thresholdPct);
+    return;
+  }
   if (tab === 'seasonality') {
     exportSeasonalityCsv(ticker, [
       ...analysis.byMonth,
