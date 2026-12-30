@@ -1,12 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as echarts from 'echarts';
-import { ArrowUpRight, Bookmark, BookmarkCheck, Calendar, Download } from 'lucide-react';
+import { ArrowUpRight, Bookmark, BookmarkCheck, Calendar, ChevronDown, ChevronUp, Download } from 'lucide-react';
 import { MONTH_NAMES_RU, formatPct, formatPrice } from '../lib/analytics';
 import { exportYearOutcomesCsv } from '../lib/csv';
 import {
   computeAvailableYears,
   evaluateDateWindow,
   getMaxDayForMonth,
+  resolveEffectiveMinYears,
 } from '../lib/yearlySeasonality';
 import type { DailyBar } from '../lib/yearlySeasonality';
 import type {
@@ -34,11 +35,33 @@ interface YearlyPatternsViewProps {
 }
 
 const DURATION_PRESETS = [
+  { label: 'Все (5–95 дн)', min: 5, max: 95 },
   { label: '1–2 нед', min: 5, max: 14 },
   { label: '2–6 нед', min: 14, max: 45 },
-  { label: '10–60 дн', min: 10, max: 60 },
   { label: '1–3 мес', min: 25, max: 95 },
 ];
+
+function buildPlainSummary(ticker: string, p: YearlyPattern, thresholdPct: number): string {
+  const years = p.yearResults.map((y) => y.year);
+  const yearRange =
+    years.length === 1
+      ? `в ${years[0]} году`
+      : years.length === 2
+      ? `в ${years[0]} и ${years[1]} гг.`
+      : `за ${years[0]}–${years[years.length - 1]} гг.`;
+  const moveWord = p.direction === 'up' ? 'росла' : 'падала';
+  const dirPct = Math.abs(p.avgReturnPct).toFixed(1);
+  const sign = p.direction === 'up' ? '+' : '−';
+  const ddText =
+    Math.abs(p.worstMaePct) >= 0.5
+      ? ` Внутри периода цена временно откатывалась против сделки до ${p.worstMaePct.toFixed(1)}%.`
+      : '';
+  const sampleNote =
+    p.yearsTotal <= 2
+      ? ' В истории пока мало лет — воспринимайте как наблюдение, а не гарантию.'
+      : '';
+  return `${ticker}: ${yearRange} в период с ${p.label.replace(' — ', ' по ')} цена ${moveWord} минимум на ${thresholdPct.toFixed(1)}% в ${p.yearsMatched} из ${p.yearsTotal} лет (${p.hitRatePct.toFixed(0)}%). В среднем получалось ${sign}${dirPct}%.${ddText}${sampleNote}`;
+}
 
 const YearlyOverlayChart: React.FC<{
   pattern: YearlyPattern;
@@ -325,13 +348,28 @@ export const YearlyPatternsView: React.FC<YearlyPatternsViewProps> = ({
     );
   const [selectedPatternId, setSelectedPatternId] = useState<string | null>(null);
   const [manualActive, setManualActive] = useState(false);
+  const [manualOpen, setManualOpen] = useState(false);
   const [manualDir, setManualDir] = useState<'up' | 'down'>(direction === 'down' ? 'down' : 'up');
   const detailRef = useRef<HTMLDivElement>(null);
 
-  const availableYears = useMemo(() => computeAvailableYears(dailyBars), [dailyBars]);
+  // При смене тикера сбрасываем выбор на лучшее автоматически найденное окно
+  useEffect(() => {
+    setSelectedPatternId(null);
+    setManualActive(false);
+  }, [ticker]);
 
-  // Активная ручная проверка диапазона
+  const availableYears = useMemo(() => computeAvailableYears(dailyBars), [dailyBars]);
+  const effectiveMinYears = useMemo(
+    () => resolveEffectiveMinYears(scanParams.minYears, availableYears.length),
+    [scanParams.minYears, availableYears.length]
+  );
+  const minYearsAutoAdjusted =
+    scanParams.minYears > 0 && scanParams.minYears > availableYears.length && availableYears.length >= 2;
+  const firstDateLabel = dailyBars[0]?.dateLabel ?? '';
+
+  // Ручная проверка диапазона (раскрывается только по желанию пользователя)
   const manualPattern = useMemo(() => {
+    if (!manualOpen && !manualActive) return null;
     const dir: 'up' | 'down' = direction === 'both' ? manualDir : direction;
     return evaluateDateWindow(
       dailyBars,
@@ -344,6 +382,8 @@ export const YearlyPatternsView: React.FC<YearlyPatternsViewProps> = ({
       true
     );
   }, [
+    manualOpen,
+    manualActive,
     dailyBars,
     scanParams.manualStartMonth,
     scanParams.manualStartDay,
@@ -354,11 +394,11 @@ export const YearlyPatternsView: React.FC<YearlyPatternsViewProps> = ({
     manualDir,
   ]);
 
-  // Выбранное окно с пересчитанными кривыми (curves = true) для графика наложения лет
+  // Выбранное окно с пересчитанными кривыми для графика наложения лет
   const activePattern = useMemo((): YearlyPattern | null => {
     if (manualActive) return manualPattern;
     const picked = patterns.find((p) => p.id === selectedPatternId) ?? patterns[0] ?? null;
-    if (!picked) return manualPattern;
+    if (!picked) return null;
     return evaluateDateWindow(
       dailyBars,
       picked.startMonth,
@@ -415,111 +455,132 @@ export const YearlyPatternsView: React.FC<YearlyPatternsViewProps> = ({
         </div>
       )}
 
-      {availableYears.length < 3 && (
+      {minYearsAutoAdjusted && (
         <div className="rounded-md border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
-          В текущей выборке всего <strong>{availableYears.length}</strong> неполных/полных год(а). Для надёжного поиска закономерностей год к году выберите глубину <strong>10л</strong>, включите склейку серий фьючерсов в левой панели или загрузите CSV за 5–10 лет.
+          У <strong>{ticker}</strong> в базе есть история только с <strong>{firstDateLabel}</strong> ({availableYears.length} календарн. г.).
+          Фильтр «Мин. лет» стоял на <strong>{scanParams.minYears} лет</strong>, поэтому поиск автоматически выполнен по доступным годам (от <strong>{effectiveMinYears} лет</strong>).
         </div>
       )}
 
-      {/* Панель фильтров автопоиска + ручная проверка любого диапазона */}
-      <div className="grid grid-cols-1 gap-4 rounded-lg border border-slate-800 bg-[#111827] p-4 xl:grid-cols-12">
-        {/* Автопоиск */}
-        <div className="space-y-3 xl:col-span-7 xl:border-r xl:border-slate-800 xl:pr-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-xs font-semibold text-slate-200">
-              Автопоиск повторяющихся периодов ({availableYears.length} лет в базе)
+      {!minYearsAutoAdjusted && availableYears.length < 3 && (
+        <div className="rounded-md border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
+          В текущей выборке всего <strong>{availableYears.length}</strong> год(а) истории (с {firstDateLabel}). Чем меньше лет, тем выше риск случайного совпадения.
+        </div>
+      )}
+
+      {/* Главная панель: автоматический поиск (без ручного ввода дат) */}
+      <div className="rounded-lg border border-slate-800 bg-[#111827] p-4 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-100">
+              Автопоиск периодов, когда {ticker} стабильно рос или падал
             </h2>
-            <div className="flex items-center gap-1 rounded bg-slate-900 p-0.5">
-              {DURATION_PRESETS.map((pr) => {
-                const active = scanParams.minDurationDays === pr.min && scanParams.maxDurationDays === pr.max;
-                return (
-                  <button
-                    key={pr.label}
-                    type="button"
-                    onClick={() => {
-                      setManualActive(false);
-                      onScanParamsChange({
-                        ...scanParams,
-                        minDurationDays: pr.min,
-                        maxDurationDays: pr.max,
-                      });
-                    }}
-                    className={`rounded px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                      active ? 'bg-slate-800 text-amber-400' : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {pr.label}
-                  </button>
-                );
-              })}
-            </div>
+            <p className="mt-0.5 text-xs text-slate-400">
+              Указывать даты вручную не нужно — терминал сам перебирает весь календарный год и находит повторяющиеся отрезки.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1 rounded bg-slate-900 p-0.5">
+            {DURATION_PRESETS.map((pr) => {
+              const active = scanParams.minDurationDays === pr.min && scanParams.maxDurationDays === pr.max;
+              return (
+                <button
+                  key={pr.label}
+                  type="button"
+                  onClick={() => {
+                    setManualActive(false);
+                    onScanParamsChange({
+                      ...scanParams,
+                      minDurationDays: pr.min,
+                      maxDurationDays: pr.max,
+                    });
+                  }}
+                  className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                    active ? 'bg-slate-800 text-amber-400' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {pr.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+          <div className="space-y-1">
+            <label className="block text-[11px] text-slate-400">Длина окна от (дней)</label>
+            <input
+              type="number"
+              min={3}
+              max={150}
+              value={scanParams.minDurationDays}
+              onChange={(e) => {
+                const v = Math.max(3, Math.min(150, Number(e.target.value) || 5));
+                setManualActive(false);
+                updateScan('minDurationDays', v);
+              }}
+              className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 tabular-nums focus:border-amber-500 focus:outline-none"
+            />
           </div>
 
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-            <div className="space-y-1">
-              <label className="block text-[11px] text-slate-400">От (дней)</label>
-              <input
-                type="number"
-                min={3}
-                max={150}
-                value={scanParams.minDurationDays}
-                onChange={(e) => {
-                  const v = Math.max(3, Math.min(150, Number(e.target.value) || 5));
-                  updateScan('minDurationDays', v);
-                }}
-                className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 tabular-nums focus:border-amber-500 focus:outline-none"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <label className="block text-[11px] text-slate-400">До (дней)</label>
-              <input
-                type="number"
-                min={5}
-                max={180}
-                value={scanParams.maxDurationDays}
-                onChange={(e) => {
-                  const v = Math.max(scanParams.minDurationDays, Math.min(180, Number(e.target.value) || 60));
-                  updateScan('maxDurationDays', v);
-                }}
-                className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 tabular-nums focus:border-amber-500 focus:outline-none"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="text-slate-400">Совпадение</span>
-                <span className="font-mono text-amber-400 tabular-nums">≥ {scanParams.minHitRatePct}%</span>
-              </div>
-              <input
-                type="range"
-                min={50}
-                max={100}
-                step={5}
-                value={scanParams.minHitRatePct}
-                onChange={(e) => {
-                  setManualActive(false);
-                  updateScan('minHitRatePct', Number(e.target.value));
-                }}
-                className="w-full accent-amber-500 cursor-pointer mt-2"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <label className="block text-[11px] text-slate-400">Мин. лет</label>
-              <select
-                value={scanParams.minYears}
-                onChange={(e) => updateScan('minYears', Number(e.target.value))}
-                className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-amber-500 focus:outline-none cursor-pointer"
-              >
-                {[2, 3, 4, 5, 6, 7, 8, 10].map((y) => (
-                  <option key={y} value={y}>{y} лет</option>
-                ))}
-              </select>
-            </div>
+          <div className="space-y-1">
+            <label className="block text-[11px] text-slate-400">До (дней)</label>
+            <input
+              type="number"
+              min={5}
+              max={180}
+              value={scanParams.maxDurationDays}
+              onChange={(e) => {
+                const v = Math.max(scanParams.minDurationDays, Math.min(180, Number(e.target.value) || 95));
+                setManualActive(false);
+                updateScan('maxDurationDays', v);
+              }}
+              className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 tabular-nums focus:border-amber-500 focus:outline-none"
+            />
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+          <div className="space-y-1">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="text-slate-400">Как часто срабатывало</span>
+              <span className="font-mono text-amber-400 tabular-nums">≥ {scanParams.minHitRatePct}% лет</span>
+            </div>
+            <input
+              type="range"
+              min={50}
+              max={100}
+              step={5}
+              value={scanParams.minHitRatePct}
+              onChange={(e) => {
+                setManualActive(false);
+                updateScan('minHitRatePct', Number(e.target.value));
+              }}
+              className="w-full accent-amber-500 cursor-pointer mt-2"
+            />
+          </div>
+
+          <div className="space-y-1">
+            <label className="block text-[11px] text-slate-400">
+              Мин. лет (в базе {availableYears.length})
+            </label>
+            <select
+              value={scanParams.minYears}
+              onChange={(e) => {
+                setManualActive(false);
+                updateScan('minYears', Number(e.target.value));
+              }}
+              className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-amber-500 focus:outline-none cursor-pointer"
+            >
+              <option value={0}>Авто (от {resolveEffectiveMinYears(0, availableYears.length)} л.)</option>
+              {[2, 3, 4, 5, 6, 7, 8, 10].map((y) => (
+                <option key={y} value={y}>
+                  {y} лет{y > availableYears.length ? ' (мало данных)' : ''}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/80 pt-3 text-xs text-slate-400">
+          <div className="flex flex-wrap items-center gap-4">
             <label className="inline-flex items-center gap-2 cursor-pointer select-none">
               <input
                 type="checkbox"
@@ -527,135 +588,142 @@ export const YearlyPatternsView: React.FC<YearlyPatternsViewProps> = ({
                 onChange={(e) => updateScan('deduplicate', e.target.checked)}
                 className="accent-amber-500 rounded cursor-pointer"
               />
-              <span>Убирать перекрывающиеся копии окон</span>
+              <span>Показывать только разные периоды (без похожих копий)</span>
             </label>
-            <span className="font-mono text-[11px] tabular-nums">
-              Найдено окон: <strong className="text-slate-100">{patterns.length}</strong> · Цель: {direction === 'up' ? `▲ ≥+${thresholdPct.toFixed(1)}%` : direction === 'down' ? `▼ ≤-${thresholdPct.toFixed(1)}%` : `▲/▼ ≥${thresholdPct.toFixed(1)}%`}
-            </span>
-          </div>
-        </div>
 
-        {/* Ручная проверка любого диапазона дат */}
-        <div className="space-y-3 xl:col-span-5 xl:pl-1">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-200">
-              <Calendar className="h-3.5 w-3.5 text-amber-400" />
-              Ручная проверка диапазона дат
-            </h2>
-            {direction === 'both' && (
-              <div className="flex items-center gap-1 rounded bg-slate-900 p-0.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setManualDir('up');
-                    setManualActive(true);
-                  }}
-                  className={`rounded px-2 py-0.5 text-[11px] cursor-pointer ${
-                    manualDir === 'up' ? 'bg-emerald-500/20 text-emerald-300' : 'text-slate-400'
-                  }`}
-                >
-                  ▲ Рост
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setManualDir('down');
-                    setManualActive(true);
-                  }}
-                  className={`rounded px-2 py-0.5 text-[11px] cursor-pointer ${
-                    manualDir === 'down' ? 'bg-rose-500/20 text-rose-300' : 'text-slate-400'
-                  }`}
-                >
-                  ▼ Падение
-                </button>
-              </div>
-            )}
-          </div>
-
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-1">
-              <span className="block text-[11px] text-slate-400">Дата входа</span>
-              <div className="flex gap-1.5">
-                <input
-                  type="number"
-                  min={1}
-                  max={startMaxDay}
-                  value={scanParams.manualStartDay}
-                  onChange={(e) => {
-                    const v = Math.max(1, Math.min(startMaxDay, Number(e.target.value) || 1));
-                    updateScan('manualStartDay', v);
-                    setManualActive(true);
-                  }}
-                  className="w-14 rounded border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-xs text-slate-100 tabular-nums focus:border-amber-500 focus:outline-none"
-                />
-                <select
-                  value={scanParams.manualStartMonth}
-                  onChange={(e) => {
-                    const m = Number(e.target.value);
-                    const clampedD = Math.min(scanParams.manualStartDay, getMaxDayForMonth(m));
-                    onScanParamsChange({ ...scanParams, manualStartMonth: m, manualStartDay: clampedD });
-                    setManualActive(true);
-                  }}
-                  className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100 focus:border-amber-500 focus:outline-none cursor-pointer"
-                >
-                  {MONTH_NAMES_RU.map((name, idx) => (
-                    <option key={name} value={idx + 1}>{name}</option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            <div className="space-y-1">
-              <span className="block text-[11px] text-slate-400">Дата выхода</span>
-              <div className="flex gap-1.5">
-                <input
-                  type="number"
-                  min={1}
-                  max={endMaxDay}
-                  value={scanParams.manualEndDay}
-                  onChange={(e) => {
-                    const v = Math.max(1, Math.min(endMaxDay, Number(e.target.value) || 1));
-                    updateScan('manualEndDay', v);
-                    setManualActive(true);
-                  }}
-                  className="w-14 rounded border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-xs text-slate-100 tabular-nums focus:border-amber-500 focus:outline-none"
-                />
-                <select
-                  value={scanParams.manualEndMonth}
-                  onChange={(e) => {
-                    const m = Number(e.target.value);
-                    const clampedD = Math.min(scanParams.manualEndDay, getMaxDayForMonth(m));
-                    onScanParamsChange({ ...scanParams, manualEndMonth: m, manualEndDay: clampedD });
-                    setManualActive(true);
-                  }}
-                  className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100 focus:border-amber-500 focus:outline-none cursor-pointer"
-                >
-                  {MONTH_NAMES_RU.map((name, idx) => (
-                    <option key={name} value={idx + 1}>{name}</option>
-                  ))}
-                </select>
-              </div>
-            </div>
-          </div>
-
-          <div className="flex items-center justify-between gap-2 pt-0.5">
-            <span className="text-[11px] text-slate-500">
-              {manualPattern
-                ? `${manualPattern.durationDays} дн. · ${manualPattern.yearsMatched}/${manualPattern.yearsTotal} лет (${manualPattern.hitRatePct.toFixed(0)}%)`
-                : 'Поддерживается переход через Новый год'}
-            </span>
             <button
               type="button"
-              onClick={() => {
-                setManualActive(true);
-                detailRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-              }}
-              className="rounded bg-slate-800 px-3 py-1.5 text-xs font-medium text-amber-400 hover:bg-slate-700 transition-colors whitespace-nowrap cursor-pointer"
+              onClick={() => setManualOpen((v) => !v)}
+              className="inline-flex items-center gap-1 text-slate-400 hover:text-amber-400 transition-colors cursor-pointer"
             >
-              Показать разбор
+              <Calendar className="h-3.5 w-3.5" />
+              <span>Проверить свои даты вручную</span>
+              {manualOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
             </button>
           </div>
+
+          <span className="font-mono text-[11px] tabular-nums">
+            Найдено: <strong className="text-slate-100">{patterns.length}</strong> · Цель: {direction === 'up' ? `▲ ≥+${thresholdPct.toFixed(1)}%` : direction === 'down' ? `▼ ≤−${thresholdPct.toFixed(1)}%` : `▲/▼ ≥${thresholdPct.toFixed(1)}%`}
+          </span>
         </div>
+
+        {/* Свёрнутая по умолчанию ручная проверка */}
+        {manualOpen && (
+          <div className="border-t border-slate-800 pt-3 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium text-slate-300">
+                Дополнительно: проверка выбранного вами отрезка дат
+              </span>
+              {direction === 'both' && (
+                <div className="flex items-center gap-1 rounded bg-slate-900 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setManualDir('up');
+                      setManualActive(true);
+                    }}
+                    className={`rounded px-2 py-0.5 text-[11px] cursor-pointer ${
+                      manualDir === 'up' ? 'bg-emerald-500/20 text-emerald-300' : 'text-slate-400'
+                    }`}
+                  >
+                    ▲ Рост
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setManualDir('down');
+                      setManualActive(true);
+                    }}
+                    className={`rounded px-2 py-0.5 text-[11px] cursor-pointer ${
+                      manualDir === 'down' ? 'bg-rose-500/20 text-rose-300' : 'text-slate-400'
+                    }`}
+                  >
+                    ▼ Падение
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="space-y-1">
+                <span className="block text-[11px] text-slate-400">Дата входа</span>
+                <div className="flex gap-1.5">
+                  <input
+                    type="number"
+                    min={1}
+                    max={startMaxDay}
+                    value={scanParams.manualStartDay}
+                    onChange={(e) => {
+                      const v = Math.max(1, Math.min(startMaxDay, Number(e.target.value) || 1));
+                      updateScan('manualStartDay', v);
+                      setManualActive(true);
+                    }}
+                    className="w-14 rounded border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-xs text-slate-100 tabular-nums focus:border-amber-500 focus:outline-none"
+                  />
+                  <select
+                    value={scanParams.manualStartMonth}
+                    onChange={(e) => {
+                      const m = Number(e.target.value);
+                      const clampedD = Math.min(scanParams.manualStartDay, getMaxDayForMonth(m));
+                      onScanParamsChange({ ...scanParams, manualStartMonth: m, manualStartDay: clampedD });
+                      setManualActive(true);
+                    }}
+                    className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100 focus:border-amber-500 focus:outline-none cursor-pointer"
+                  >
+                    {MONTH_NAMES_RU.map((name, idx) => (
+                      <option key={name} value={idx + 1}>{name}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <span className="block text-[11px] text-slate-400">Дата выхода</span>
+                <div className="flex gap-1.5">
+                  <input
+                    type="number"
+                    min={1}
+                    max={endMaxDay}
+                    value={scanParams.manualEndDay}
+                    onChange={(e) => {
+                      const v = Math.max(1, Math.min(endMaxDay, Number(e.target.value) || 1));
+                      updateScan('manualEndDay', v);
+                      setManualActive(true);
+                    }}
+                    className="w-14 rounded border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-xs text-slate-100 tabular-nums focus:border-amber-500 focus:outline-none"
+                  />
+                  <select
+                    value={scanParams.manualEndMonth}
+                    onChange={(e) => {
+                      const m = Number(e.target.value);
+                      const clampedD = Math.min(scanParams.manualEndDay, getMaxDayForMonth(m));
+                      onScanParamsChange({ ...scanParams, manualEndMonth: m, manualEndDay: clampedD });
+                      setManualActive(true);
+                    }}
+                    className="min-w-0 flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100 focus:border-amber-500 focus:outline-none cursor-pointer"
+                  >
+                    {MONTH_NAMES_RU.map((name, idx) => (
+                      <option key={name} value={idx + 1}>{name}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex items-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setManualActive(true);
+                    detailRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                  }}
+                  className="w-full rounded bg-slate-800 px-3 py-1.5 text-xs font-medium text-amber-400 hover:bg-slate-700 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  Показать разбор{manualPattern ? ` (${manualPattern.durationDays} дн.)` : ''}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Детальный разбор выбранного периода */}
@@ -732,25 +800,30 @@ export const YearlyPatternsView: React.FC<YearlyPatternsViewProps> = ({
             </div>
           </div>
 
+          {/* Простое объяснение без сложных терминов */}
+          <div className="border-b border-slate-800 bg-slate-950/40 px-4 py-2.5 text-xs leading-relaxed text-slate-200">
+            {buildPlainSummary(ticker, activePattern, thresholdPct)}
+          </div>
+
           {/* Метрики выбранного окна */}
           <div className="grid grid-cols-2 divide-y divide-slate-800 border-b border-slate-800 sm:grid-cols-3 lg:grid-cols-6 lg:divide-x lg:divide-y-0">
             <div className="px-4 py-2.5">
-              <div className="text-[11px] text-slate-400">Совпадение по годам</div>
+              <div className="text-[11px] text-slate-400">Совпало лет</div>
               <div className="mt-0.5 font-mono text-base font-semibold text-amber-400 tabular-nums">
                 {activePattern.hitRatePct.toFixed(0)}%
               </div>
               <div className="text-[11px] font-mono text-slate-500 tabular-nums">
-                {activePattern.yearsMatched} / {activePattern.yearsTotal} · в +{activePattern.yearsPositiveDir}
+                {activePattern.yearsMatched} из {activePattern.yearsTotal} · в плюс {activePattern.yearsPositiveDir}
               </div>
             </div>
 
             <div className="px-4 py-2.5">
-              <div className="text-[11px] text-slate-400">Средний / Медиана</div>
+              <div className="text-[11px] text-slate-400">Средний итог</div>
               <div className={`mt-0.5 font-mono text-base font-semibold tabular-nums ${activePattern.avgReturnPct >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                 {formatPct(activePattern.avgReturnPct)}
               </div>
               <div className="text-[11px] font-mono text-slate-500 tabular-nums">
-                мед. {formatPct(activePattern.medianReturnPct)}
+                обычно {formatPct(activePattern.medianReturnPct)}
               </div>
             </div>
 
@@ -764,28 +837,28 @@ export const YearlyPatternsView: React.FC<YearlyPatternsViewProps> = ({
               </div>
             </div>
 
-            <div className="px-4 py-2.5">
-              <div className="text-[11px] text-slate-400">Макс. ход (MFE)</div>
+            <div className="px-4 py-2.5" title="Насколько сильно цена успевала уйти в нужную сторону внутри периода">
+              <div className="text-[11px] text-slate-400">Лучший пик внутри</div>
               <div className="mt-0.5 font-mono text-base font-semibold text-emerald-400 tabular-nums">
                 +{activePattern.avgMfePct.toFixed(2)}%
               </div>
               <div className="text-[11px] font-mono text-slate-500 tabular-nums">
-                пик +{activePattern.maxMfePct.toFixed(2)}%
+                макс. +{activePattern.maxMfePct.toFixed(2)}%
               </div>
             </div>
 
-            <div className="px-4 py-2.5">
-              <div className="text-[11px] text-slate-400">Просадка (MAE)</div>
+            <div className="px-4 py-2.5" title="Самое сильное временное движение против сделки внутри периода">
+              <div className="text-[11px] text-slate-400">Просадка по пути</div>
               <div className="mt-0.5 font-mono text-base font-semibold text-rose-400 tabular-nums">
                 {activePattern.avgMaePct.toFixed(2)}%
               </div>
               <div className="text-[11px] font-mono text-slate-500 tabular-nums">
-                макс. {activePattern.worstMaePct.toFixed(2)}%
+                худш. {activePattern.worstMaePct.toFixed(2)}%
               </div>
             </div>
 
-            <div className="px-4 py-2.5">
-              <div className="text-[11px] text-slate-400">Доходность / MAE</div>
+            <div className="px-4 py-2.5" title="Во сколько раз средний итог больше средней просадки">
+              <div className="text-[11px] text-slate-400">Прибыль / риск</div>
               <div className="mt-0.5 font-mono text-base font-semibold text-slate-100 tabular-nums">
                 {activePattern.profitToMaeRatio.toFixed(2)}×
               </div>
@@ -915,8 +988,8 @@ export const YearlyPatternsView: React.FC<YearlyPatternsViewProps> = ({
                 <th className="px-3 py-2.5 text-right">Совпадение по годам</th>
                 <th className="px-3 py-2.5 text-right">Сред. итог</th>
                 <th className="px-3 py-2.5 text-right">Медиана</th>
-                <th className="px-3 py-2.5 text-right">Ср. MFE</th>
-                <th className="px-3 py-2.5 text-right">Макс. MAE</th>
+                <th className="px-3 py-2.5 text-right" title="Средний максимальный ход в нужную сторону внутри периода">Лучший пик</th>
+                <th className="px-3 py-2.5 text-right" title="Самая сильная временная просадка против сделки внутри периода">Худш. просадка</th>
                 <th className="px-3 py-2.5 text-right">Мин — Макс</th>
                 <th className="px-4 py-2.5 text-right">Действия</th>
               </tr>
@@ -924,12 +997,29 @@ export const YearlyPatternsView: React.FC<YearlyPatternsViewProps> = ({
             <tbody className="divide-y divide-slate-800/60">
               {patterns.length === 0 ? (
                 <tr>
-                  <td colSpan={10} className="px-4 py-8 text-center text-slate-400">
-                    При текущих параметрах (порог ≥ {thresholdPct.toFixed(1)}%, совпадение ≥ {scanParams.minHitRatePct}%, мин. {scanParams.minYears} лет) периоды не найдены.
-                    <br />
-                    <span className="text-slate-500">
-                      Попробуйте снизить порог движения, уменьшить процент совпадения или выбрать глубину истории 10 лет / склейку серий фьючерсов.
-                    </span>
+                  <td colSpan={10} className="px-4 py-10 text-center">
+                    <p className="text-sm font-medium text-slate-200">
+                      При текущих фильтрах (порог ≥ {thresholdPct.toFixed(1)}%, совпадение ≥ {scanParams.minHitRatePct}%, от {effectiveMinYears} лет) периоды не найдены
+                    </p>
+                    <p className="mt-1.5 text-xs text-slate-400">
+                      Попробуйте расширить длину окна до 5–95 дней, включить режим «Авто» для лет или немного снизить процент совпадения.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setManualActive(false);
+                        onScanParamsChange({
+                          ...scanParams,
+                          minDurationDays: 5,
+                          maxDurationDays: 95,
+                          minHitRatePct: 70,
+                          minYears: 0,
+                        });
+                      }}
+                      className="mt-4 inline-flex items-center rounded-md bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 transition-colors cursor-pointer"
+                    >
+                      Ослабить фильтры (Авто, 5–95 дн., ≥ 70%)
+                    </button>
                   </td>
                 </tr>
               ) : (

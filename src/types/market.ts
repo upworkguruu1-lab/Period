@@ -111,10 +111,10 @@ export interface YearlyScanParams {
 }
 
 export const DEFAULT_YEARLY_PARAMS: YearlyScanParams = {
-  minDurationDays: 10,
-  maxDurationDays: 60,
+  minDurationDays: 5,
+  maxDurationDays: 95,
   minHitRatePct: 70,
-  minYears: 3,
+  minYears: 0,
   deduplicate: true,
   manualStartMonth: 11,
   manualStartDay: 27,

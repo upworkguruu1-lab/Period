@@ -143,6 +143,28 @@ export function computeAvailableYears(dailyBars: DailyBar[]): number[] {
   return Array.from(yearsSet).sort((a, b) => a - b);
 }
 
+/**
+ * Автоматически ограничивает требование «Мин. лет» реальной глубиной данных,
+ * чтобы молодые фьючерсы (например, Какао с 2024 г.) не возвращали 0 окон.
+ */
+export function resolveEffectiveMinYears(
+  requestedMinYears: number,
+  availableYearsCount: number
+): number {
+  if (availableYearsCount <= 1) return 2;
+  if (requestedMinYears <= 0) {
+    // Режим «Авто»
+    if (availableYearsCount >= 10) return 7;
+    if (availableYearsCount >= 5) return Math.min(4, availableYearsCount - 1);
+    return 2;
+  }
+  if (requestedMinYears > availableYearsCount) {
+    // Если запросили больше лет, чем есть в базе, берём максимум полных пар (для 2–3 лет -> 2)
+    return availableYearsCount <= 3 ? 2 : Math.max(2, availableYearsCount - 1);
+  }
+  return Math.max(2, requestedMinYears);
+}
+
 export function evaluateDateWindow(
   dailyBars: DailyBar[],
   startMonth: number,
@@ -316,24 +338,44 @@ export function evaluateDateWindow(
   };
 }
 
+function circularIntervalOverlapRatio(
+  s1: number,
+  d1: number,
+  s2: number,
+  d2: number
+): number {
+  // Быстрый расчёт пересечения двух календарных интервалов на круге 0..364
+  const len1 = Math.min(365, d1 + 1);
+  const len2 = Math.min(365, d2 + 1);
+  const segs = (s: number, len: number): Array<[number, number]> => {
+    const start = ((s % 365) + 365) % 365;
+    const end = start + len;
+    if (end <= 365) return [[start, end]];
+    return [
+      [start, 365],
+      [0, end - 365],
+    ];
+  };
+  let inter = 0;
+  for (const [a0, a1] of segs(s1, len1)) {
+    for (const [b0, b1] of segs(s2, len2)) {
+      const lo = Math.max(a0, b0);
+      const hi = Math.min(a1, b1);
+      if (hi > lo) inter += hi - lo;
+    }
+  }
+  const minSize = Math.min(len1, len2);
+  return minSize > 0 ? inter / minSize : 0;
+}
+
 function windowOverlap(a: YearlyPattern, b: YearlyPattern): number {
   if (a.direction !== b.direction) return 0;
-  const expand = (p: YearlyPattern): Set<number> => {
-    const s = monthDayToDoy(p.startMonth, p.startDay);
-    const set = new Set<number>();
-    for (let d = 0; d <= p.durationDays; d++) {
-      set.add((s + d) % 365);
-    }
-    return set;
-  };
-  const sa = expand(a);
-  const sb = expand(b);
-  let inter = 0;
-  for (const d of sa) {
-    if (sb.has(d)) inter++;
-  }
-  const minSize = Math.min(sa.size, sb.size);
-  return minSize > 0 ? inter / minSize : 0;
+  return circularIntervalOverlapRatio(
+    monthDayToDoy(a.startMonth, a.startDay),
+    a.durationDays,
+    monthDayToDoy(b.startMonth, b.startDay),
+    b.durationDays
+  );
 }
 
 /**
@@ -346,7 +388,7 @@ export function scanYearlyPatterns(
   directionFilter: DirectionFilter
 ): YearlyPattern[] {
   const years = computeAvailableYears(dailyBars);
-  const minYears = Math.max(2, scanParams.minYears);
+  const minYears = resolveEffectiveMinYears(scanParams.minYears, years.length);
   if (years.length < minYears || dailyBars.length < 30) return [];
 
   const minDur = Math.max(3, Math.min(180, Math.round(scanParams.minDurationDays)));
@@ -476,12 +518,23 @@ export function scanYearlyPatterns(
     return bDirRet - aDirRet;
   });
 
-  // Выбираем лучшие кандидаты и пересчитываем для них ТОЧНЫЕ MFE / MAE / кривые по реальным барам
-  const limitToEval = scanParams.deduplicate ? Math.min(candidates.length, 320) : Math.min(candidates.length, 80);
+  // Дедуплицируем прямо во время перебора кандидатов, чтобы одно сильное движение
+  // с десятками сдвигов на 1–2 дня не вытесняло остальные периоды года
   const results: YearlyPattern[] = [];
+  const acceptedMeta: Array<{ sDoy: number; dur: number; direction: 'up' | 'down' }> = [];
+  const maxEvalCount = scanParams.deduplicate ? Math.min(candidates.length, 4000) : Math.min(candidates.length, 80);
 
-  for (let i = 0; i < limitToEval; i++) {
+  for (let i = 0; i < maxEvalCount; i++) {
     const c = candidates[i];
+    if (scanParams.deduplicate) {
+      const overlapsFast = acceptedMeta.some(
+        (m) =>
+          m.direction === c.direction &&
+          circularIntervalOverlapRatio(m.sDoy, m.dur, c.sDoy, c.dur) > 0.45
+      );
+      if (overlapsFast) continue;
+    }
+
     const startMd = doyToMonthDay(c.sDoy);
     const endMd = doyToMonthDay(c.sDoy + c.dur);
     const full = evaluateDateWindow(
@@ -498,11 +551,12 @@ export function scanYearlyPatterns(
     if (full.yearsTotal < minYears || full.hitRatePct < minHitRate) continue;
 
     if (scanParams.deduplicate) {
-      const overlapsExisting = results.some((existing) => windowOverlap(existing, full) > 0.55);
+      const overlapsExisting = results.some((existing) => windowOverlap(existing, full) > 0.45);
       if (overlapsExisting) continue;
     }
 
     results.push(full);
+    acceptedMeta.push({ sDoy: c.sDoy, dur: c.dur, direction: c.direction });
     if (results.length >= 60) break;
   }
 

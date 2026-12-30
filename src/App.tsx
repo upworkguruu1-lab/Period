@@ -9,7 +9,12 @@ import { TradePlanView } from './components/TradePlanView';
 import { YearlyPatternsView } from './components/YearlyPatternsView';
 import { formatPct, runAnalysis } from './lib/analytics';
 import { exportActiveTabCsv, parseCandlesCsv } from './lib/csv';
-import { aggregateToDaily, scanYearlyPatterns } from './lib/yearlySeasonality';
+import {
+  aggregateToDaily,
+  computeAvailableYears,
+  resolveEffectiveMinYears,
+  scanYearlyPatterns,
+} from './lib/yearlySeasonality';
 import {
   DEFAULT_ANALYSIS_PARAMS,
   DEFAULT_YEARLY_PARAMS,
@@ -331,6 +336,16 @@ export default function App() {
     if (candles.length === 0) return [];
     return aggregateToDaily(candles);
   }, [candles]);
+
+  const availableYearsCount = useMemo(
+    () => computeAvailableYears(dailyBars).length,
+    [dailyBars]
+  );
+
+  const effectiveMinYears = useMemo(
+    () => resolveEffectiveMinYears(yearlyParams.minYears, availableYearsCount),
+    [yearlyParams.minYears, availableYearsCount]
+  );
 
   const yearlyPatterns = useMemo(() => {
     if (dailyBars.length < 30) return [];
@@ -704,7 +719,7 @@ export default function App() {
                     {yearlyPatterns.length}
                   </div>
                   <div className="text-[11px] font-mono text-slate-500 tabular-nums">
-                    за {analysis.summary.yearsSpan.toFixed(1)} г.
+                    от {effectiveMinYears} г. · база {analysis.summary.yearsSpan.toFixed(1)} г.
                   </div>
                 </div>
 
