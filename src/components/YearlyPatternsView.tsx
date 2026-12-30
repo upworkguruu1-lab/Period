@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as echarts from 'echarts';
-import { ArrowUpRight, Calendar, Download } from 'lucide-react';
+import { ArrowUpRight, Bookmark, BookmarkCheck, Calendar, Download } from 'lucide-react';
 import { MONTH_NAMES_RU, formatPct, formatPrice } from '../lib/analytics';
 import { exportYearOutcomesCsv } from '../lib/csv';
 import {
@@ -28,6 +28,9 @@ interface YearlyPatternsViewProps {
   stitchMeta: StitchMeta | null;
   onFocusOnChart: (focus: HighlightFocus) => void;
   onToast: (msg: string) => void;
+  savedPlanKeys: Set<string>;
+  onToggleSavePattern: (pattern: YearlyPattern) => void;
+  onSaveAllPatterns: (patterns: YearlyPattern[]) => void;
 }
 
 const DURATION_PRESETS = [
@@ -312,7 +315,14 @@ export const YearlyPatternsView: React.FC<YearlyPatternsViewProps> = ({
   stitchMeta,
   onFocusOnChart,
   onToast,
+  savedPlanKeys,
+  onToggleSavePattern,
+  onSaveAllPatterns,
 }) => {
+  const isPatternSaved = (p: YearlyPattern) =>
+    savedPlanKeys.has(
+      `${ticker}|${p.direction}|${p.startMonth}-${p.startDay}|${p.endMonth}-${p.endDay}|${thresholdPct.toFixed(1)}`
+    );
   const [selectedPatternId, setSelectedPatternId] = useState<string | null>(null);
   const [manualActive, setManualActive] = useState(false);
   const [manualDir, setManualDir] = useState<'up' | 'down'>(direction === 'down' ? 'down' : 'up');
@@ -673,7 +683,33 @@ export const YearlyPatternsView: React.FC<YearlyPatternsViewProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {(() => {
+                const saved = isPatternSaved(activePattern);
+                return (
+                  <button
+                    type="button"
+                    onClick={() => onToggleSavePattern(activePattern)}
+                    className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      saved
+                        ? 'border border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                        : 'border border-slate-700 bg-slate-800 text-slate-100 hover:border-amber-500/60 hover:text-amber-300'
+                    }`}
+                  >
+                    {saved ? (
+                      <>
+                        <BookmarkCheck className="h-3.5 w-3.5" />
+                        В плане
+                      </>
+                    ) : (
+                      <>
+                        <Bookmark className="h-3.5 w-3.5" />
+                        В план
+                      </>
+                    )}
+                  </button>
+                );
+              })()}
               <button
                 type="button"
                 onClick={() => {
@@ -849,12 +885,24 @@ export const YearlyPatternsView: React.FC<YearlyPatternsViewProps> = ({
       {/* Таблица найденных повторяющихся периодов */}
       <div className="rounded-lg border border-slate-800 bg-[#111827] overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-4 py-3">
-          <h3 className="text-sm font-semibold text-slate-100">
-            Найденные периоды с повторением из года в год
-          </h3>
-          <span className="text-xs text-slate-500">
-            Клик по строке открывает график наложения лет и таблицу MFE/MAE выше
-          </span>
+          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+            <h3 className="text-sm font-semibold text-slate-100">
+              Найденные периоды с повторением из года в год
+            </h3>
+            <span className="text-xs text-slate-500">
+              Клик по строке открывает график наложения лет и таблицу MFE/MAE выше
+            </span>
+          </div>
+          {patterns.length > 0 && (
+            <button
+              type="button"
+              onClick={() => onSaveAllPatterns(patterns)}
+              className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-100 transition-colors hover:border-amber-500/60 hover:text-amber-300 cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Bookmark className="h-3.5 w-3.5" />
+              Сохранить все целевые ({patterns.length})
+            </button>
+          )}
         </div>
 
         <div className="overflow-x-auto">
@@ -870,7 +918,7 @@ export const YearlyPatternsView: React.FC<YearlyPatternsViewProps> = ({
                 <th className="px-3 py-2.5 text-right">Ср. MFE</th>
                 <th className="px-3 py-2.5 text-right">Макс. MAE</th>
                 <th className="px-3 py-2.5 text-right">Мин — Макс</th>
-                <th className="px-4 py-2.5 text-right">График</th>
+                <th className="px-4 py-2.5 text-right">Действия</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/60">
@@ -947,18 +995,40 @@ export const YearlyPatternsView: React.FC<YearlyPatternsViewProps> = ({
                       <td className="px-3 py-2 text-right font-mono text-slate-400 tabular-nums whitespace-nowrap">
                         {formatPct(p.minReturnPct)} · {formatPct(p.maxReturnPct)}
                       </td>
-                      <td className="px-4 py-2 text-right">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleHighlightAllYears(p);
-                          }}
-                          className="inline-flex items-center gap-0.5 text-amber-400 hover:text-amber-300 cursor-pointer"
-                        >
-                          Зоны
-                          <ArrowUpRight className="h-3.5 w-3.5" />
-                        </button>
+                      <td className="px-4 py-2 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center justify-end gap-2.5">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onToggleSavePattern(p);
+                            }}
+                            title={isPatternSaved(p) ? 'Убрать из плана' : 'Добавить в план'}
+                            aria-label={isPatternSaved(p) ? 'Убрать из плана' : 'Добавить в план'}
+                            className={`inline-flex items-center justify-center rounded p-1 transition-colors cursor-pointer ${
+                              isPatternSaved(p)
+                                ? 'text-emerald-400 hover:bg-emerald-500/15'
+                                : 'text-slate-400 hover:bg-slate-800 hover:text-amber-300'
+                            }`}
+                          >
+                            {isPatternSaved(p) ? (
+                              <BookmarkCheck className="h-3.5 w-3.5" />
+                            ) : (
+                              <Bookmark className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleHighlightAllYears(p);
+                            }}
+                            className="inline-flex items-center gap-0.5 text-amber-400 hover:text-amber-300 cursor-pointer"
+                          >
+                            Зоны
+                            <ArrowUpRight className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );

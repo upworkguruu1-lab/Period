@@ -5,6 +5,7 @@ import { ClustersView } from './components/ClustersView';
 import { JournalView } from './components/JournalView';
 import { SeasonalityView } from './components/SeasonalityView';
 import { Sidebar } from './components/Sidebar';
+import { TradePlanView } from './components/TradePlanView';
 import { YearlyPatternsView } from './components/YearlyPatternsView';
 import { formatPct, runAnalysis } from './lib/analytics';
 import { exportActiveTabCsv, parseCandlesCsv } from './lib/csv';
@@ -23,7 +24,9 @@ import type {
   HighlightFocus,
   Instrument,
   InstrumentType,
+  SavedTradePlanItem,
   StitchMeta,
+  YearlyPattern,
   YearlyScanParams,
 } from './types/market';
 
@@ -32,6 +35,11 @@ const STORAGE_PARAMS_KEY = 'mospattern_params_v1';
 const STORAGE_TF_KEY = 'mospattern_tf_v1';
 const STORAGE_YEARLY_KEY = 'mospattern_yearly_v1';
 const STORAGE_FUT_MODE_KEY = 'mospattern_fut_mode_v1';
+const STORAGE_PLAN_KEY = 'mospattern_trade_plan_v1';
+
+function makePlanKey(ticker: string, p: YearlyPattern, thresholdPct: number): string {
+  return `${ticker}|${p.direction}|${p.startMonth}-${p.startDay}|${p.endMonth}-${p.endDay}|${thresholdPct.toFixed(1)}`;
+}
 
 function loadJson<T>(key: string, fallback: T): T {
   try {
@@ -87,6 +95,9 @@ export default function App() {
   const [candlesTruncated, setCandlesTruncated] = useState(false);
 
   const [focus, setFocus] = useState<HighlightFocus | null>(null);
+  const [tradePlan, setTradePlan] = useState<SavedTradePlanItem[]>(() =>
+    loadJson<SavedTradePlanItem[]>(STORAGE_PLAN_KEY, [])
+  );
   const [toast, setToast] = useState<string | null>(null);
 
   const emptyFileInputRef = useRef<HTMLInputElement>(null);
@@ -118,6 +129,10 @@ export default function App() {
   useEffect(() => {
     try { localStorage.setItem(STORAGE_FUT_MODE_KEY, JSON.stringify(futuresHistoryMode)); } catch { /* ignore */ }
   }, [futuresHistoryMode]);
+
+  useEffect(() => {
+    try { localStorage.setItem(STORAGE_PLAN_KEY, JSON.stringify(tradePlan)); } catch { /* ignore */ }
+  }, [tradePlan]);
 
   // Проверка наличия серверного токена Т-Инвестиции
   useEffect(() => {
@@ -322,25 +337,130 @@ export default function App() {
     return scanYearlyPatterns(dailyBars, yearlyParams, params.thresholdPct, params.direction);
   }, [dailyBars, yearlyParams, params.thresholdPct, params.direction]);
 
+  const savedPlanKeys = useMemo(
+    () =>
+      new Set(
+        tradePlan.map(
+          (item) =>
+            `${item.ticker}|${item.direction}|${item.startMonth}-${item.startDay}|${item.endMonth}-${item.endDay}|${item.targetThresholdPct.toFixed(1)}`
+        )
+      ),
+    [tradePlan]
+  );
+
+  const buildPlanItem = useCallback(
+    (pat: YearlyPattern): SavedTradePlanItem => {
+      const ticker = selectedInstrument?.ticker ?? 'UNKNOWN';
+      const instrumentName = selectedInstrument?.name ?? ticker;
+      return {
+        id: makePlanKey(ticker, pat, params.thresholdPct),
+        ticker,
+        instrumentName,
+        startMonth: pat.startMonth,
+        startDay: pat.startDay,
+        endMonth: pat.endMonth,
+        endDay: pat.endDay,
+        durationDays: pat.durationDays,
+        label: pat.label,
+        direction: pat.direction,
+        targetThresholdPct: Number(params.thresholdPct.toFixed(1)),
+        yearsMatched: pat.yearsMatched,
+        yearsTotal: pat.yearsTotal,
+        hitRatePct: pat.hitRatePct,
+        avgReturnPct: pat.avgReturnPct,
+        medianReturnPct: pat.medianReturnPct,
+        avgMfePct: pat.avgMfePct,
+        worstMaePct: pat.worstMaePct,
+        note: '',
+        savedAt: new Date().toISOString(),
+      };
+    },
+    [selectedInstrument, params.thresholdPct]
+  );
+
+  const handleToggleSavePattern = useCallback(
+    (pat: YearlyPattern) => {
+      if (!selectedInstrument) return;
+      const key = makePlanKey(selectedInstrument.ticker, pat, params.thresholdPct);
+      setTradePlan((prev) => {
+        const exists = prev.some((item) => item.id === key);
+        if (exists) {
+          showToast(`Удалено из плана: ${selectedInstrument.ticker} ${pat.label}`);
+          return prev.filter((item) => item.id !== key);
+        }
+        showToast(`Добавлено в план: ${selectedInstrument.ticker} ${pat.label}`);
+        return [buildPlanItem(pat), ...prev];
+      });
+    },
+    [selectedInstrument, params.thresholdPct, buildPlanItem, showToast]
+  );
+
+  const handleSaveAllPatterns = useCallback(
+    (pats: YearlyPattern[]) => {
+      if (!selectedInstrument || pats.length === 0) return;
+      setTradePlan((prev) => {
+        const existingIds = new Set(prev.map((item) => item.id));
+        const toAdd: SavedTradePlanItem[] = [];
+        for (const p of pats) {
+          const key = makePlanKey(selectedInstrument.ticker, p, params.thresholdPct);
+          if (!existingIds.has(key)) {
+            existingIds.add(key);
+            toAdd.push(buildPlanItem(p));
+          }
+        }
+        if (toAdd.length === 0) {
+          showToast('Все эти периоды уже сохранены в плане');
+          return prev;
+        }
+        showToast(`Добавлено ${toAdd.length} период(ов) в план`);
+        return [...toAdd, ...prev];
+      });
+    },
+    [selectedInstrument, params.thresholdPct, buildPlanItem, showToast]
+  );
+
+  const handleRemovePlanItem = useCallback(
+    (id: string) => {
+      setTradePlan((prev) => prev.filter((item) => item.id !== id));
+      showToast('Период удалён из плана');
+    },
+    [showToast]
+  );
+
+  const handleUpdatePlanNote = useCallback((id: string, note: string) => {
+    setTradePlan((prev) =>
+      prev.map((item) => (item.id === id ? { ...item, note } : item))
+    );
+  }, []);
+
+  const handleClearPlan = useCallback(() => {
+    setTradePlan([]);
+    showToast('План сделок очищен');
+  }, [showToast]);
+
   const handleFocusOnChart = useCallback((nextFocus: HighlightFocus) => {
     setFocus(nextFocus);
     setActiveTab('chart');
   }, []);
 
+  const canExport = Boolean(analysis) || (activeTab === 'plan' && tradePlan.length > 0);
+
   const handleExport = () => {
-    if (!analysis || !selectedInstrument) return;
+    if (!canExport) return;
     exportActiveTabCsv(
-      selectedInstrument.ticker,
+      selectedInstrument?.ticker ?? 'plan',
       activeTab,
       analysis,
       yearlyPatterns,
-      params.thresholdPct
+      params.thresholdPct,
+      tradePlan
     );
     showToast('Файл CSV сохранён');
   };
 
   const navTabs: Array<{ id: AppTab; label: string }> = [
     { id: 'yearly', label: 'По годам' },
+    { id: 'plan', label: tradePlan.length > 0 ? `План (${tradePlan.length})` : 'План' },
     { id: 'chart', label: 'График' },
     { id: 'seasonality', label: 'Календарь' },
     { id: 'clusters', label: 'Кластеры' },
@@ -396,7 +516,7 @@ export default function App() {
           <button
             type="button"
             onClick={handleExport}
-            disabled={!analysis}
+            disabled={!canExport}
             className="inline-flex items-center gap-1.5 rounded-md bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-35 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="h-3.5 w-3.5" />
@@ -439,8 +559,19 @@ export default function App() {
         />
 
         <main className="min-w-0 flex-1 overflow-y-auto px-4 py-5 lg:px-6">
+          {/* Вкладка «План» доступна всегда, даже без выбранного инструмента */}
+          {activeTab === 'plan' && (
+            <TradePlanView
+              items={tradePlan}
+              onRemove={handleRemovePlanItem}
+              onUpdateNote={handleUpdatePlanNote}
+              onClearAll={handleClearPlan}
+              onGoToYearly={() => setActiveTab('yearly')}
+            />
+          )}
+
           {/* Состояние загрузки */}
-          {candlesLoading && (
+          {activeTab !== 'plan' && candlesLoading && (
             <div className="space-y-4">
               <div className="grid grid-cols-2 gap-3 lg:grid-cols-6">
                 {[0, 1, 2, 3, 4, 5].map((i) => (
@@ -457,7 +588,7 @@ export default function App() {
           )}
 
           {/* Состояние ошибки */}
-          {!candlesLoading && candlesError && candles.length === 0 && (
+          {activeTab !== 'plan' && !candlesLoading && candlesError && candles.length === 0 && (
             <div className="mx-auto mt-12 max-w-lg rounded-lg border border-rose-900/60 bg-[#111827] p-6 text-center">
               <h2 className="text-base font-semibold text-rose-300">Не удалось загрузить котировки</h2>
               <p className="mt-2 text-sm text-slate-300">{candlesError}</p>
@@ -486,7 +617,7 @@ export default function App() {
           )}
 
           {/* Начальный экран */}
-          {!candlesLoading && !candlesError && candles.length === 0 && (
+          {activeTab !== 'plan' && !candlesLoading && !candlesError && candles.length === 0 && (
             <div className="mx-auto mt-10 max-w-2xl rounded-lg border border-slate-800 bg-[#111827] p-8">
               <h1 className="text-xl font-semibold text-slate-50">
                 Повторяющиеся периоды год к году на акциях и фьючерсах
@@ -557,7 +688,7 @@ export default function App() {
           )}
 
           {/* Рабочий вид */}
-          {!candlesLoading && analysis && selectedInstrument && (
+          {activeTab !== 'plan' && !candlesLoading && analysis && selectedInstrument && (
             <div className="space-y-5">
               {candlesTruncated && (
                 <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-200">
@@ -653,6 +784,9 @@ export default function App() {
                   stitchMeta={stitchMeta}
                   onFocusOnChart={handleFocusOnChart}
                   onToast={showToast}
+                  savedPlanKeys={savedPlanKeys}
+                  onToggleSavePattern={handleToggleSavePattern}
+                  onSaveAllPatterns={handleSaveAllPatterns}
                 />
               )}
 

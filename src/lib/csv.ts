@@ -2,6 +2,7 @@ import type {
   AnalysisResult,
   Candle,
   MoveEvent,
+  SavedTradePlanItem,
   SeasonalWindow,
   VolatilityCluster,
   YearlyPattern,
@@ -357,13 +358,56 @@ export function exportYearOutcomesCsv(ticker: string, pattern: YearlyPattern) {
   triggerDownload(`mospattern_${ticker}_${pattern.startMonth}-${pattern.startDay}_${pattern.endMonth}-${pattern.endDay}.csv`, csv);
 }
 
+export function exportTradePlanCsv(items: SavedTradePlanItem[]) {
+  const header = [
+    'Тикер',
+    'Инструмент',
+    'Период',
+    'Дней',
+    'Направление',
+    'Цель %',
+    'Совпало лет',
+    'Всего лет',
+    'Совпадение %',
+    'Средний итог %',
+    'Медиана %',
+    'Сред. MFE %',
+    'Макс. просадка MAE %',
+    'Заметка',
+  ];
+  const rows = items.map((item) => [
+    item.ticker,
+    item.instrumentName,
+    item.label,
+    item.durationDays,
+    item.direction === 'up' ? 'Рост' : 'Падение',
+    item.direction === 'up' ? `+${item.targetThresholdPct.toFixed(1)}` : `-${item.targetThresholdPct.toFixed(1)}`,
+    item.yearsMatched,
+    item.yearsTotal,
+    item.hitRatePct.toFixed(1),
+    item.avgReturnPct.toFixed(2),
+    item.medianReturnPct.toFixed(2),
+    item.avgMfePct.toFixed(2),
+    item.worstMaePct.toFixed(2),
+    item.note,
+  ]);
+  const csv = [header, ...rows].map((r) => r.map(csvEscape).join(';')).join('\r\n');
+  triggerDownload('mospattern_trade_plan.csv', csv);
+}
+
 export function exportActiveTabCsv(
   ticker: string,
   tab: string,
-  analysis: AnalysisResult,
+  analysis: AnalysisResult | null,
   yearlyPatterns?: YearlyPattern[],
-  thresholdPct = 2.0
+  thresholdPct = 2.0,
+  tradePlan?: SavedTradePlanItem[]
 ) {
+  if (tab === 'plan' && tradePlan) {
+    exportTradePlanCsv(tradePlan);
+    return;
+  }
+  if (!analysis) return;
   if (tab === 'yearly' && yearlyPatterns) {
     exportYearlyPatternsCsv(ticker, yearlyPatterns, thresholdPct);
     return;

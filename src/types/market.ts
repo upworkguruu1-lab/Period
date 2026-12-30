@@ -316,4 +316,27 @@ export interface HighlightFocus {
   zoomToRange?: { startIndex: number; endIndex: number };
 }
 
-export type AppTab = 'yearly' | 'chart' | 'seasonality' | 'clusters' | 'journal';
+export interface SavedTradePlanItem {
+  id: string;
+  ticker: string;
+  instrumentName: string;
+  startMonth: number;
+  startDay: number;
+  endMonth: number;
+  endDay: number;
+  durationDays: number;
+  label: string;
+  direction: 'up' | 'down';
+  targetThresholdPct: number;
+  yearsMatched: number;
+  yearsTotal: number;
+  hitRatePct: number;
+  avgReturnPct: number;
+  medianReturnPct: number;
+  avgMfePct: number;
+  worstMaePct: number;
+  note: string;
+  savedAt: string;
+}
+
+export type AppTab = 'yearly' | 'plan' | 'chart' | 'seasonality' | 'clusters' | 'journal';
