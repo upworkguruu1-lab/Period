@@ -35,10 +35,11 @@ interface YearlyPatternsViewProps {
 }
 
 const DURATION_PRESETS = [
-  { label: 'Все (5–95 дн)', min: 5, max: 95 },
+  { label: '1–7 дн', min: 1, max: 7 },
   { label: '1–2 нед', min: 5, max: 14 },
   { label: '2–6 нед', min: 14, max: 45 },
   { label: '1–3 мес', min: 25, max: 95 },
+  { label: 'Все (1–95 дн)', min: 1, max: 95 },
 ];
 
 function buildPlainSummary(ticker: string, p: YearlyPattern, thresholdPct: number): string {
@@ -52,15 +53,12 @@ function buildPlainSummary(ticker: string, p: YearlyPattern, thresholdPct: numbe
   const moveWord = p.direction === 'up' ? 'росла' : 'падала';
   const dirPct = Math.abs(p.avgReturnPct).toFixed(1);
   const sign = p.direction === 'up' ? '+' : '−';
-  const ddText =
-    Math.abs(p.worstMaePct) >= 0.5
-      ? ` Внутри периода цена временно откатывалась против сделки до ${p.worstMaePct.toFixed(1)}%.`
-      : '';
+  const slTpText = ` Ориентир: Stop Loss ${p.recommendedSlPct.toFixed(1)}%, Take Profit +${p.recommendedTpPct.toFixed(1)}% (R/R ${p.riskRewardRatio.toFixed(2)}×).`;
   const sampleNote =
     p.yearsTotal <= 2
       ? ' В истории пока мало лет — воспринимайте как наблюдение, а не гарантию.'
       : '';
-  return `${ticker}: ${yearRange} в период с ${p.label.replace(' — ', ' по ')} цена ${moveWord} минимум на ${thresholdPct.toFixed(1)}% в ${p.yearsMatched} из ${p.yearsTotal} лет (${p.hitRatePct.toFixed(0)}%). В среднем получалось ${sign}${dirPct}%.${ddText}${sampleNote}`;
+  return `${ticker}: ${yearRange} с ${p.label.replace(' — ', ' по ')} цена ${moveWord} минимум на ${thresholdPct.toFixed(1)}% в ${p.yearsMatched} из ${p.yearsTotal} лет (${p.hitRatePct.toFixed(0)}%). В среднем получалось ${sign}${dirPct}%.${slTpText}${sampleNote}`;
 }
 
 const YearlyOverlayChart: React.FC<{
@@ -347,6 +345,7 @@ export const YearlyPatternsView: React.FC<YearlyPatternsViewProps> = ({
       `${ticker}|${p.direction}|${p.startMonth}-${p.startDay}|${p.endMonth}-${p.endDay}|${thresholdPct.toFixed(1)}`
     );
   const [selectedPatternId, setSelectedPatternId] = useState<string | null>(null);
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set());
   const [manualActive, setManualActive] = useState(false);
   const [manualOpen, setManualOpen] = useState(false);
   const [manualDir, setManualDir] = useState<'up' | 'down'>(direction === 'down' ? 'down' : 'up');
@@ -355,8 +354,45 @@ export const YearlyPatternsView: React.FC<YearlyPatternsViewProps> = ({
   // При смене тикера сбрасываем выбор на лучшее автоматически найденное окно
   useEffect(() => {
     setSelectedPatternId(null);
+    setCheckedIds(new Set());
     setManualActive(false);
   }, [ticker]);
+
+  // Синхронизируем отмеченные чекбоксы со списком актуальных периодов
+  useEffect(() => {
+    setCheckedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const valid = new Set(patterns.map((p) => p.id));
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (valid.has(id)) next.add(id);
+      }
+      return next.size === prev.size ? prev : next;
+    });
+  }, [patterns]);
+
+  const toggleCheck = (id: string) => {
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const allChecked = patterns.length > 0 && patterns.every((p) => checkedIds.has(p.id));
+  const checkedPatterns = useMemo(
+    () => patterns.filter((p) => checkedIds.has(p.id)),
+    [patterns, checkedIds]
+  );
+
+  const toggleCheckAll = () => {
+    if (allChecked) {
+      setCheckedIds(new Set());
+    } else {
+      setCheckedIds(new Set(patterns.map((p) => p.id)));
+    }
+  };
 
   const availableYears = useMemo(() => computeAvailableYears(dailyBars), [dailyBars]);
   const effectiveMinYears = useMemo(
@@ -510,11 +546,11 @@ export const YearlyPatternsView: React.FC<YearlyPatternsViewProps> = ({
             <label className="block text-[11px] text-slate-400">Длина окна от (дней)</label>
             <input
               type="number"
-              min={3}
+              min={1}
               max={150}
               value={scanParams.minDurationDays}
               onChange={(e) => {
-                const v = Math.max(3, Math.min(150, Number(e.target.value) || 5));
+                const v = Math.max(1, Math.min(150, Number(e.target.value) || 1));
                 setManualActive(false);
                 updateScan('minDurationDays', v);
               }}
@@ -526,11 +562,11 @@ export const YearlyPatternsView: React.FC<YearlyPatternsViewProps> = ({
             <label className="block text-[11px] text-slate-400">До (дней)</label>
             <input
               type="number"
-              min={5}
+              min={1}
               max={180}
               value={scanParams.maxDurationDays}
               onChange={(e) => {
-                const v = Math.max(scanParams.minDurationDays, Math.min(180, Number(e.target.value) || 95));
+                const v = Math.max(scanParams.minDurationDays, Math.min(180, Number(e.target.value) || 1));
                 setManualActive(false);
                 updateScan('maxDurationDays', v);
               }}
@@ -868,6 +904,35 @@ export const YearlyPatternsView: React.FC<YearlyPatternsViewProps> = ({
             </div>
           </div>
 
+          {/* Рекомендуемые ориентиры Stop Loss и Take Profit */}
+          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 bg-[#0D1424] px-4 py-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+              <div className="flex items-baseline gap-2" title={activePattern.direction === 'up' ? 'Выход из покупки, если цена пойдёт вниз против сделки' : 'Выход из шорта, если цена пойдёт вверх против сделки'}>
+                <span className="text-slate-400">Рек. Stop Loss:</span>
+                <span className="font-mono text-sm font-semibold text-rose-400 tabular-nums">
+                  {activePattern.recommendedSlPct.toFixed(2)}%
+                </span>
+              </div>
+              <div className="flex items-baseline gap-2" title="Реалистичная цель прибыли на основе прошлых лет">
+                <span className="text-slate-400">Рек. Take Profit:</span>
+                <span className="font-mono text-sm font-semibold text-emerald-400 tabular-nums">
+                  +{activePattern.recommendedTpPct.toFixed(2)}%
+                </span>
+              </div>
+              <div className="flex items-baseline gap-2">
+                <span className="text-slate-400">Риск / Прибыль:</span>
+                <span className="font-mono text-sm font-semibold text-amber-400 tabular-nums">
+                  1 : {activePattern.riskRewardRatio.toFixed(2)}
+                </span>
+              </div>
+            </div>
+            <span className="text-[11px] text-slate-500">
+              {activePattern.direction === 'up'
+                ? 'Покупка: стоп ниже входа, тейк выше входа'
+                : 'Шорт: стоп при росте цены, тейк при падении'}
+            </span>
+          </div>
+
           {/* Графики наложения лет и доходности по годам */}
           <div className="grid grid-cols-1 divide-y divide-slate-800 border-b border-slate-800 lg:grid-cols-2 lg:divide-x lg:divide-y-0">
             <div className="p-4">
@@ -963,34 +1028,64 @@ export const YearlyPatternsView: React.FC<YearlyPatternsViewProps> = ({
               Найденные периоды с повторением из года в год
             </h3>
             <span className="text-xs text-slate-500">
-              Клик по строке открывает график наложения лет и таблицу MFE/MAE выше
+              Отметьте нужные галочками и сохраните в «План» — клик по строке открывает график выше
             </span>
           </div>
           {patterns.length > 0 && (
-            <button
-              type="button"
-              onClick={() => onSaveAllPatterns(patterns)}
-              className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-100 transition-colors hover:border-amber-500/60 hover:text-amber-300 cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <Bookmark className="h-3.5 w-3.5" />
-              Сохранить все целевые ({patterns.length})
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              {checkedPatterns.length > 0 ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setCheckedIds(new Set())}
+                    className="text-xs text-slate-400 hover:text-slate-200 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    Снять выбор
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSaveAllPatterns(checkedPatterns);
+                      setCheckedIds(new Set());
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-amber-400 cursor-pointer whitespace-nowrap"
+                  >
+                    <Bookmark className="h-3.5 w-3.5" />
+                    В план выбранные ({checkedPatterns.length})
+                  </button>
+                </>
+              ) : (
+                <span className="text-[11px] text-slate-500 whitespace-nowrap">
+                  Выберите периоды галочками слева
+                </span>
+              )}
+            </div>
           )}
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[840px] border-collapse text-left text-xs">
+          <table className="w-full min-w-[980px] border-collapse text-left text-xs">
             <thead>
               <tr className="border-b border-slate-800 text-[11px] font-medium text-slate-400">
-                <th className="px-4 py-2.5">Период</th>
+                <th className="w-10 px-3 py-2.5 text-center">
+                  <input
+                    type="checkbox"
+                    checked={allChecked}
+                    onChange={toggleCheckAll}
+                    disabled={patterns.length === 0}
+                    title="Выбрать все периоды в списке"
+                    aria-label="Выбрать все периоды в списке"
+                    className="accent-amber-500 rounded cursor-pointer disabled:opacity-30"
+                  />
+                </th>
+                <th className="px-3 py-2.5">Период</th>
                 <th className="px-3 py-2.5 text-right">Дней</th>
                 <th className="px-3 py-2.5">Направление</th>
                 <th className="px-3 py-2.5 text-right">Совпадение по годам</th>
                 <th className="px-3 py-2.5 text-right">Сред. итог</th>
-                <th className="px-3 py-2.5 text-right">Медиана</th>
+                <th className="px-3 py-2.5 text-right" title="Рекомендуемые Stop Loss и Take Profit по прошлым годам">SL / TP</th>
                 <th className="px-3 py-2.5 text-right" title="Средний максимальный ход в нужную сторону внутри периода">Лучший пик</th>
                 <th className="px-3 py-2.5 text-right" title="Самая сильная временная просадка против сделки внутри периода">Худш. просадка</th>
-                <th className="px-3 py-2.5 text-right">Мин — Макс</th>
                 <th className="px-4 py-2.5 text-right">Действия</th>
               </tr>
             </thead>
@@ -1002,7 +1097,7 @@ export const YearlyPatternsView: React.FC<YearlyPatternsViewProps> = ({
                       При текущих фильтрах (порог ≥ {thresholdPct.toFixed(1)}%, совпадение ≥ {scanParams.minHitRatePct}%, от {effectiveMinYears} лет) периоды не найдены
                     </p>
                     <p className="mt-1.5 text-xs text-slate-400">
-                      Попробуйте расширить длину окна до 5–95 дней, включить режим «Авто» для лет или немного снизить процент совпадения.
+                      Попробуйте расширить длину окна до 1–95 дней, включить режим «Авто» для лет или немного снизить процент совпадения.
                     </p>
                     <button
                       type="button"
@@ -1010,7 +1105,7 @@ export const YearlyPatternsView: React.FC<YearlyPatternsViewProps> = ({
                         setManualActive(false);
                         onScanParamsChange({
                           ...scanParams,
-                          minDurationDays: 5,
+                          minDurationDays: 1,
                           maxDurationDays: 95,
                           minHitRatePct: 70,
                           minYears: 0,
@@ -1018,13 +1113,14 @@ export const YearlyPatternsView: React.FC<YearlyPatternsViewProps> = ({
                       }}
                       className="mt-4 inline-flex items-center rounded-md bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 transition-colors cursor-pointer"
                     >
-                      Ослабить фильтры (Авто, 5–95 дн., ≥ 70%)
+                      Ослабить фильтры (Авто, 1–95 дн., ≥ 70%)
                     </button>
                   </td>
                 </tr>
               ) : (
                 patterns.map((p) => {
                   const isActive = !manualActive && (activePattern?.id === p.id);
+                  const isChecked = checkedIds.has(p.id);
                   return (
                     <tr
                       key={p.id}
@@ -1034,10 +1130,26 @@ export const YearlyPatternsView: React.FC<YearlyPatternsViewProps> = ({
                         detailRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
                       }}
                       className={`h-10 cursor-pointer transition-colors ${
-                        isActive ? 'bg-amber-500/10' : 'hover:bg-slate-800/50'
+                        isActive
+                          ? 'bg-amber-500/10'
+                          : isChecked
+                          ? 'bg-slate-800/40'
+                          : 'hover:bg-slate-800/50'
                       }`}
                     >
-                      <td className="px-4 py-2 font-medium text-slate-100 whitespace-nowrap">
+                      <td
+                        className="w-10 px-3 py-2 text-center"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={() => toggleCheck(p.id)}
+                          aria-label={`Выбрать период ${p.label}`}
+                          className="accent-amber-500 rounded cursor-pointer"
+                        />
+                      </td>
+                      <td className="px-3 py-2 font-medium text-slate-100 whitespace-nowrap">
                         {p.label}
                       </td>
                       <td className="px-3 py-2 text-right font-mono text-slate-400 tabular-nums">
@@ -1073,17 +1185,19 @@ export const YearlyPatternsView: React.FC<YearlyPatternsViewProps> = ({
                       >
                         {formatPct(p.avgReturnPct)}
                       </td>
-                      <td className="px-3 py-2 text-right font-mono text-slate-300 tabular-nums">
-                        {formatPct(p.medianReturnPct)}
+                      <td
+                        className="px-3 py-2 text-right font-mono tabular-nums whitespace-nowrap"
+                        title={`Stop Loss ${p.recommendedSlPct.toFixed(2)}% / Take Profit +${p.recommendedTpPct.toFixed(2)}% (R/R 1:${p.riskRewardRatio.toFixed(2)})`}
+                      >
+                        <span className="text-rose-400">{p.recommendedSlPct.toFixed(1)}%</span>
+                        <span className="mx-1 text-slate-600">/</span>
+                        <span className="text-emerald-400">+{p.recommendedTpPct.toFixed(1)}%</span>
                       </td>
                       <td className="px-3 py-2 text-right font-mono text-emerald-400 tabular-nums">
                         +{p.avgMfePct.toFixed(2)}%
                       </td>
                       <td className="px-3 py-2 text-right font-mono text-rose-400 tabular-nums">
                         {p.worstMaePct.toFixed(2)}%
-                      </td>
-                      <td className="px-3 py-2 text-right font-mono text-slate-400 tabular-nums whitespace-nowrap">
-                        {formatPct(p.minReturnPct)} · {formatPct(p.maxReturnPct)}
                       </td>
                       <td className="px-4 py-2 text-right whitespace-nowrap">
                         <div className="inline-flex items-center justify-end gap-2.5">

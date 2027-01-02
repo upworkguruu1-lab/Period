@@ -309,6 +309,45 @@ export function evaluateDateWindow(
   const absAvgMae = Math.abs(avgMaePct);
   const profitToMaeRatio = absAvgMae > 0.05 ? Math.max(0, absAvgDirRet / absAvgMae) : absAvgDirRet > 0 ? 9.9 : 0;
 
+  const pctAt = (values: number[], p: number): number => {
+    if (values.length === 0) return 0;
+    const sorted = [...values].sort((a, b) => a - b);
+    const idx = Math.max(0, Math.min(sorted.length - 1, (sorted.length - 1) * p));
+    const lo = Math.floor(idx);
+    const hi = Math.ceil(idx);
+    if (lo === hi) return sorted[lo];
+    return sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
+  };
+
+  // База для расчёта SL/TP: приоритет успешным годам, чтобы единичный форс-мажор не ломал ориентир
+  const matchedYears = yearResults.filter((r) => r.matchedThreshold);
+  const positiveYears = yearResults.filter((r) => r.isDirectionPositive);
+  const refYears =
+    matchedYears.length >= 2
+      ? matchedYears
+      : positiveYears.length >= 1
+      ? positiveYears
+      : yearResults;
+
+  const refAbsMaes = refYears.map((r) => Math.abs(r.maePct));
+  const refMfes = refYears.map((r) => r.mfePct);
+  const refDirReturns = refYears.map((r) => (direction === 'up' ? r.returnPct : -r.returnPct));
+
+  // SL: 75-й перцентиль просадки успешных лет с запасом 15% + мин. отступ 0.25%
+  const baseSl = pctAt(refAbsMaes, 0.75) * 1.15 + 0.25;
+  const slFloor = Math.max(0.5, thresholdPct * 0.4);
+  const slCap = Math.min(35, Math.max(Math.abs(worstMaePct) * 1.15 + 0.3, thresholdPct * 1.5, 2));
+  const slAbs = Math.max(slFloor, Math.min(slCap, baseSl));
+  const recommendedSlPct = -Number(slAbs.toFixed(2));
+
+  // TP: реалистичная цель между 40-м перцентилем лучшего пика и медианой закрытия (не ниже порога)
+  const p40Mfe = pctAt(refMfes, 0.4);
+  const medDirRet = median(refDirReturns);
+  const blendedTp = medDirRet > 0 ? p40Mfe * 0.65 + medDirRet * 0.35 : p40Mfe;
+  const recommendedTpPct = Number(Math.max(thresholdPct, 0.5, blendedTp).toFixed(2));
+
+  const riskRewardRatio = slAbs > 0.01 ? Number((recommendedTpPct / slAbs).toFixed(2)) : 0;
+
   return {
     id: `yp-${direction}-${startMonth}-${startDay}-${endMonth}-${endDay}`,
     startMonth,
@@ -334,6 +373,9 @@ export function evaluateDateWindow(
     bestYear: bestObj.year,
     worstYear: worstObj.year,
     profitToMaeRatio,
+    recommendedSlPct,
+    recommendedTpPct,
+    riskRewardRatio,
     yearResults,
   };
 }
@@ -345,8 +387,9 @@ function circularIntervalOverlapRatio(
   d2: number
 ): number {
   // Быстрый расчёт пересечения двух календарных интервалов на круге 0..364
-  const len1 = Math.min(365, d1 + 1);
-  const len2 = Math.min(365, d2 + 1);
+  // Используем длину в днях (>=1), чтобы соседние 1-дневные окна (Пн→Вт и Вт→Ср) не считались копиями
+  const len1 = Math.max(1, Math.min(365, d1));
+  const len2 = Math.max(1, Math.min(365, d2));
   const segs = (s: number, len: number): Array<[number, number]> => {
     const start = ((s % 365) + 365) % 365;
     const end = start + len;
@@ -391,7 +434,7 @@ export function scanYearlyPatterns(
   const minYears = resolveEffectiveMinYears(scanParams.minYears, years.length);
   if (years.length < minYears || dailyBars.length < 30) return [];
 
-  const minDur = Math.max(3, Math.min(180, Math.round(scanParams.minDurationDays)));
+  const minDur = Math.max(1, Math.min(180, Math.round(scanParams.minDurationDays)));
   const maxDur = Math.max(minDur, Math.min(180, Math.round(scanParams.maxDurationDays)));
   const minHitRate = Math.max(0, Math.min(100, scanParams.minHitRatePct));
 
@@ -439,10 +482,18 @@ export function scanYearlyPatterns(
     }
   }
 
-  // Адаптивный шаг перебора, чтобы даже на диапазоне 5–180 дней и 15 годах расчёт шёл <100ms
+  // Адаптивный шаг перебора: короткие окна 1–5 дн. проверяем всегда с шагом 1
   const durSpan = maxDur - minDur + 1;
   const durStep = durSpan > 80 ? 3 : durSpan > 35 ? 2 : 1;
   const startStep = durSpan > 100 ? 2 : 1;
+  const durationSet = new Set<number>();
+  for (let d = minDur; d <= Math.min(maxDur, 5); d++) {
+    durationSet.add(d);
+  }
+  for (let d = minDur; d <= maxDur; d += durStep) {
+    durationSet.add(d);
+  }
+  const durations = Array.from(durationSet).sort((a, b) => a - b);
 
   const directions: Array<'up' | 'down'> =
     directionFilter === 'both' ? ['up', 'down'] : [directionFilter];
@@ -461,7 +512,7 @@ export function scanYearlyPatterns(
 
   for (const dir of directions) {
     for (let sDoy = 0; sDoy < 365; sDoy += startStep) {
-      for (let dur = minDur; dur <= maxDur; dur += durStep) {
+      for (const dur of durations) {
         const eDoy = (sDoy + dur) % 365;
         const wraps = sDoy + dur >= 365;
 

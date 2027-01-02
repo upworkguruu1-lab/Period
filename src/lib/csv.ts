@@ -301,6 +301,9 @@ export function exportYearlyPatternsCsv(ticker: string, patterns: YearlyPattern[
     'Макс. MFE %',
     'Сред. MAE %',
     'Макс. просадка MAE %',
+    'Рек. Stop Loss %',
+    'Рек. Take Profit %',
+    'R/R',
     'Мин. итог %',
     'Макс. итог %',
     'Лучший год',
@@ -320,6 +323,9 @@ export function exportYearlyPatternsCsv(ticker: string, patterns: YearlyPattern[
     p.maxMfePct.toFixed(2),
     p.avgMaePct.toFixed(2),
     p.worstMaePct.toFixed(2),
+    p.recommendedSlPct.toFixed(2),
+    p.recommendedTpPct.toFixed(2),
+    p.riskRewardRatio.toFixed(2),
     p.minReturnPct.toFixed(2),
     p.maxReturnPct.toFixed(2),
     p.bestYear,
@@ -373,6 +379,9 @@ export function exportTradePlanCsv(items: SavedTradePlanItem[]) {
     'Медиана %',
     'Сред. MFE %',
     'Макс. просадка MAE %',
+    'Рек. Stop Loss %',
+    'Рек. Take Profit %',
+    'R/R',
     'Заметка',
   ];
   const rows = items.map((item) => [
@@ -389,6 +398,9 @@ export function exportTradePlanCsv(items: SavedTradePlanItem[]) {
     item.medianReturnPct.toFixed(2),
     item.avgMfePct.toFixed(2),
     item.worstMaePct.toFixed(2),
+    item.recommendedSlPct !== undefined ? item.recommendedSlPct.toFixed(2) : '',
+    item.recommendedTpPct !== undefined ? item.recommendedTpPct.toFixed(2) : '',
+    item.riskRewardRatio !== undefined ? item.riskRewardRatio.toFixed(2) : '',
     item.note,
   ]);
   const csv = [header, ...rows].map((r) => r.map(csvEscape).join(';')).join('\r\n');

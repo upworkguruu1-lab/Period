@@ -111,7 +111,7 @@ export interface YearlyScanParams {
 }
 
 export const DEFAULT_YEARLY_PARAMS: YearlyScanParams = {
-  minDurationDays: 5,
+  minDurationDays: 1,
   maxDurationDays: 95,
   minHitRatePct: 70,
   minYears: 0,
@@ -177,6 +177,9 @@ export interface YearlyPattern {
   bestYear: number;
   worstYear: number;
   profitToMaeRatio: number;
+  recommendedSlPct: number; // отрицательный % (допустимый убыток)
+  recommendedTpPct: number; // положительный % (целевая прибыль)
+  riskRewardRatio: number; // TP / |SL|
   yearResults: YearOutcome[];
 }
 
@@ -335,6 +338,9 @@ export interface SavedTradePlanItem {
   medianReturnPct: number;
   avgMfePct: number;
   worstMaePct: number;
+  recommendedSlPct?: number;
+  recommendedTpPct?: number;
+  riskRewardRatio?: number;
   note: string;
   savedAt: string;
 }

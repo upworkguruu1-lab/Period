@@ -305,7 +305,8 @@ export const TradePlanView: React.FC<TradePlanViewProps> = ({
                     Сред. / Мед.{sortIcon('avgReturn')}
                   </button>
                 </th>
-                <th className="px-3 py-2.5 text-right">Ср. MFE / Макс. MAE</th>
+                <th className="px-3 py-2.5 text-right" title="Рекомендуемые Stop Loss и Take Profit">SL / TP</th>
+                <th className="px-3 py-2.5 text-right">Лучший пик / Просадка</th>
                 <th className="px-3 py-2.5">Заметка к сделке</th>
                 <th className="px-4 py-2.5 text-right">Удалить</th>
               </tr>
@@ -313,7 +314,7 @@ export const TradePlanView: React.FC<TradePlanViewProps> = ({
             <tbody className="divide-y divide-slate-800/60">
               {filtered.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="px-4 py-8 text-center text-slate-500">
+                  <td colSpan={10} className="px-4 py-8 text-center text-slate-500">
                     По выбранному фильтру записей нет.
                   </td>
                 </tr>
@@ -361,6 +362,24 @@ export const TradePlanView: React.FC<TradePlanViewProps> = ({
                       </span>
                       <span className="mx-1 text-slate-600">/</span>
                       <span className="text-slate-300">{formatPct(item.medianReturnPct)}</span>
+                    </td>
+                    <td
+                      className="px-3 py-2 text-right font-mono tabular-nums whitespace-nowrap"
+                      title={
+                        item.riskRewardRatio !== undefined
+                          ? `Соотношение риск / прибыль 1 : ${item.riskRewardRatio.toFixed(2)}`
+                          : 'Сохранено до появления расчёта SL/TP'
+                      }
+                    >
+                      {item.recommendedSlPct !== undefined && item.recommendedTpPct !== undefined ? (
+                        <>
+                          <span className="text-rose-400">{item.recommendedSlPct.toFixed(1)}%</span>
+                          <span className="mx-1 text-slate-600">/</span>
+                          <span className="text-emerald-400">+{item.recommendedTpPct.toFixed(1)}%</span>
+                        </>
+                      ) : (
+                        <span className="text-slate-600">—</span>
+                      )}
                     </td>
                     <td className="px-3 py-2 text-right font-mono tabular-nums whitespace-nowrap">
                       <span className="text-emerald-400">+{item.avgMfePct.toFixed(1)}%</span>

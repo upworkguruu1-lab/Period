@@ -386,6 +386,9 @@ export default function App() {
         medianReturnPct: pat.medianReturnPct,
         avgMfePct: pat.avgMfePct,
         worstMaePct: pat.worstMaePct,
+        recommendedSlPct: pat.recommendedSlPct,
+        recommendedTpPct: pat.recommendedTpPct,
+        riskRewardRatio: pat.riskRewardRatio,
         note: '',
         savedAt: new Date().toISOString(),
       };
